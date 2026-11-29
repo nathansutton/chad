@@ -142,9 +142,15 @@ def test_planning_sixty_thousand_tokens_is_fast():
     cached, target = _thirty_trims()
     tail = _ids(50_000_000, 50_000_000 + 60_000 - len(cached))
     cached, target = cached + tail, target + tail
-    t0 = time.perf_counter()
-    p = _plan(cached, target, common=3000)
-    assert time.perf_counter() - t0 < 0.5
+    # Best of three: ~0.12s locally, but a shared CI runner has measured 0.52s on a single
+    # noisy sample (PR #153). A real complexity regression is seconds, not tenths, and
+    # stays slow on every repeat, so the minimum keeps the guard and drops the jitter.
+    best, p = float("inf"), None
+    for _ in range(3):
+        t0 = time.perf_counter()
+        p = _plan(cached, target, common=3000)
+        best = min(best, time.perf_counter() - t0)
+    assert best < 0.5
     assert p is not None
 
 
