@@ -305,7 +305,11 @@ def test_expert_mlp_matches_the_float_experts(monkeypatch, tokens, dense_only):
             h = silu(floats["gate_proj"][e] @ x[0, t]) * (floats["up_proj"][e] @ x[0, t])
             want[0, t, j] = floats["down_proj"][e] @ h
     assert out.shape == want.shape
-    # The Metal kernels multiply in half precision; a wrong expert or row is off by
-    # the outputs' own scale (hundreds), not by a rounding.
-    assert np.abs(want).std() > 50
-    assert np.allclose(out, want, rtol=1e-2, atol=0.5), np.abs(out - want).max()
+    # Measured against the outputs' own scale. The batched Metal kernel accumulates in
+    # half precision, whose step is 1-4 at these magnitudes (macOS CI: 2.04 off at
+    # 16 picks), so a fixed absolute bound fails on rounding; a wrong expert or row is
+    # off by the whole scale.
+    scale = float(want.std())
+    assert scale > 50, scale
+    worst = float(np.abs(out - want).max())
+    assert worst < 0.02 * scale, (worst, scale)
