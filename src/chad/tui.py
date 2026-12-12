@@ -724,6 +724,10 @@ class TUI:
             # so the pinned line reads as "working", not hung, while you type ahead.
             frame = _SPINNER[(self._tick // 2) % len(_SPINNER)]
             label = self.engine.model_id.split("/")[-1]
+            # A first start's conversion says what it is doing and how far along.
+            note = getattr(self.engine, "load_note", "")
+            if note:
+                label = f"{label} · {note}"
             hint = "type ahead — runs when ready" if not qn else f"queued:{qn} — runs when ready"
             left = [("class:spinner", f" {frame} loading {label}…  "),
                     ("class:idle", f"{hint} ")]

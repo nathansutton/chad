@@ -67,23 +67,29 @@ def is_prism_pack(config: dict) -> bool:
 
 
 class _NotAModelMismatch(logging.Filter):
-    """Drops transformers' "model of type `prism_hadamard_qwen35` to instantiate a model
-    of type ``" warning. AutoTokenizer resolves the checkpoint's config to pick a
-    tokenizer class, finds no transformers model for the pack's model_type, falls back
-    to the base config and warns that the MODEL may not load. chad never instantiates
-    a transformers model (prism_pack.load builds the MLX model itself), so the warning
-    is about something that does not happen — and it printed across the banner."""
+    """Drops transformers' "model of type `<model_type>` to instantiate a model of type
+    ``" warning. AutoTokenizer resolves the checkpoint's config to pick a tokenizer
+    class, finds no transformers model for the directory's model_type, falls back to the
+    base config and warns that the MODEL may not load. chad never instantiates a
+    transformers model (prism_pack.load and gguf_qwen4.load_dir build the MLX model
+    themselves), so the warning is about something that does not happen, and it printed
+    across the banner."""
+
+    def __init__(self, model_type: str):
+        super().__init__()
+        self._needle = f"`{model_type}`"
 
     def filter(self, record: logging.LogRecord) -> bool:
-        return _MODEL_TYPE not in record.getMessage()
+        return self._needle not in record.getMessage()
 
 
 @contextlib.contextmanager
-def quiet_tokenizer_load():
-    """Scope for loading a Prism pack's tokenizer without the model-type mismatch
-    warning above; every other transformers message still comes through."""
+def quiet_tokenizer_load(model_type: str = _MODEL_TYPE):
+    """Scope for loading the tokenizer of a directory whose `model_type` transformers
+    has no model for (a Prism pack by default, or a Qwen4 GGUF directory) without the
+    mismatch warning above; every other transformers message still comes through."""
     logger = logging.getLogger("transformers.configuration_utils")
-    flt = _NotAModelMismatch()
+    flt = _NotAModelMismatch(model_type)
     logger.addFilter(flt)
     try:
         yield

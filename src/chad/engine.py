@@ -576,6 +576,12 @@ class Engine:
     # True once a Qwen4 GGUF is loaded (gguf_qwen4): mlx-lm's qwen4_exp graph, whose
     # attention layers cache a pair (keys/values + the QSA indexer's keys).
     _qwen4: bool = field(init=False, default=False)
+    # What a slow load is doing right now ("converting for MLX … 40%"), for whoever
+    # shows the user a status: the TUI's spinner reads `load_note`; a synchronous caller
+    # can set `load_progress` to be told on each change. Empty when there is nothing
+    # past "loading" to say (a warm start).
+    load_note: str = field(init=False, default="")
+    load_progress: Optional[Callable[[str], None]] = field(default=None, repr=False)
     # True when the loaded Qwen4 carries its MTP block: the cache list then ends with
     # the block's pair and the held residual (gguf_qwen4.make_mtp_cache).
     _mtp: bool = field(init=False, default=False)
@@ -746,6 +752,14 @@ class Engine:
         self.kv_bytes_per_token = self._measure_kv_bytes_per_token()
         return time.time() - t0
 
+    def _note_load(self, note: str) -> None:
+        """Record what the load is doing; tell `load_progress` when it changed."""
+        if note == self.load_note:
+            return
+        self.load_note = note
+        if self.load_progress is not None:
+            self.load_progress(note)
+
     def _load_weights(self, path: str) -> None:
         """Tokenizer first, then the weights exactly once. `_ctx_override` needs only the
         tokenizer's documented max; reading it off a full `mlx_lm.load` cost a second
@@ -759,12 +773,15 @@ class Engine:
         # declare their own model_type. mlx-lm's affine loader would find the right
         # shapes, skip the activation transform and return garbage without erroring,
         # so they route to chad's own loader on the declared type.
-        from . import prism_pack
+        from . import gguf_pack, gguf_qwen4, prism_pack
         prism = prism_pack.is_prism_pack(cfg)
-        with prism_pack.quiet_tokenizer_load() if prism else contextlib.nullcontext():
+        # Both declare a model_type transformers has no model for; it warns while
+        # picking the tokenizer class, about a model chad never asks it to build.
+        quiet = prism or gguf_qwen4.is_pack(cfg)
+        with (prism_pack.quiet_tokenizer_load(str(cfg.get("model_type", "")))
+              if quiet else contextlib.nullcontext()):
             self.tok = load_tokenizer(model_path, eos_token_ids=eos)
         override, self.effective_ctx = self._ctx_override(path)
-        from . import gguf_pack, gguf_qwen4
         if (prism or gguf_pack.is_gguf_pack(cfg)) and not gguf_pack.legacy_mlx_lm():
             raise RuntimeError(gguf_pack.LEGACY_MODEL_MESSAGE)
         if prism:
@@ -780,7 +797,9 @@ class Engine:
         # no safetensors at all. chad's own loader keeps the blocks as they are.
         if gguf_qwen4.is_pack(cfg):
             want_mtp = self.mtp and not config.flag("CHAD_NO_MTP")
-            self.model = gguf_qwen4.load_dir(str(model_path), cfg, mtp=want_mtp)
+            self.model = gguf_qwen4.load_dir(str(model_path), cfg, mtp=want_mtp,
+                                             progress=self._note_load)
+            self._note_load("")
             self.reasoning_effort_default = gguf_qwen4.REASONING_EFFORT_DEFAULT
             self.reasoning_efforts = gguf_qwen4.REASONING_EFFORTS
             self._qwen4 = True

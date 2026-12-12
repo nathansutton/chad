@@ -926,9 +926,13 @@ def materialize(gguf_path: str, cache_root: Optional[str] = None,
 
 
 def load_dir(model_path: str, config: Optional[dict] = None,
-             mtp: bool = True) -> "nn.Module":
+             mtp: bool = True,
+             progress: Optional[Callable[[str], None]] = None) -> "nn.Module":
     """The model for a directory `materialize()` built: the engine's entry point.
-    `mtp=False` leaves the file's MTP block (the drafter) unloaded."""
+    `mtp=False` leaves the file's MTP block (the drafter) unloaded. `progress` is told,
+    in a short phrase, what a first start is doing: the conversion walks ~1,500 tensors
+    and then writes a copy the size of the model, minutes on a Mac with nothing on
+    screen otherwise."""
     if config is None:
         with open(os.path.join(model_path, "config.json")) as f:
             config = json.load(f)
@@ -938,7 +942,10 @@ def load_dir(model_path: str, config: Optional[dict] = None,
     model = _load_repack(model_path, stamp, mtp=mtp)
     if model is not None:
         return model
-    model, slots = _convert(stamp["file"], stamp["table"]["file"], mtp=mtp)
+    say = progress or (lambda _note: None)
+    model, slots = _convert(stamp["file"], stamp["table"]["file"], mtp=mtp,
+                            progress=say)
+    say(f"saving the converted copy ({repack_gb(stamp['file']):.0f} GB, first start only)")
     _save_repack(model_path, model, slots, "bfloat16")
     return model
 
@@ -1123,9 +1130,11 @@ def load(gguf_path: str, table: Optional[str] = None,
 
 def _convert(gguf_path: str, table: Optional[str] = None,
              dtype: "Optional[mx.Dtype]" = None, mtp: bool = True,
+             progress: Optional[Callable[[str], None]] = None,
              ) -> "tuple[nn.Module, dict[str, gguf_pack.Slot]]":
     """The model built from the GGUF itself, and the modules it put in place of
-    mlx-lm's (what a saved copy needs to build them again)."""
+    mlx-lm's (what a saved copy needs to build them again). `progress` hears the
+    share of the file's bytes walked so far, in whole percents."""
     import gguf
     import mlx.core as mx
     import mlx.nn as nn
@@ -1149,7 +1158,18 @@ def _convert(gguf_path: str, table: Optional[str] = None,
     def assign(path: str, value) -> None:
         gguf_pack._assign(model, path, value)
 
+    # Bytes, not tensors: the expert stacks are a few hundred MB each and the norms a
+    # few KB, so a tensor count would sit near 100% for most of the wall.
+    total = sum(int(t.n_bytes) for t in reader.tensors) or 1
+    walked = 0
+    shown = -1
     for t in reader.tensors:
+        if progress is not None:
+            pct = 100 * walked // total
+            if pct != shown:
+                shown = pct
+                progress(f"converting for MLX, first start only: {pct}%")
+            walked += int(t.n_bytes)
         parts = place(t.name, g)
         if parts is None:
             continue
