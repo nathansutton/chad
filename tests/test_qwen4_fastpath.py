@@ -24,10 +24,17 @@ def test_row_reader_reads_the_rows_the_map_holds(tmp_path):
     os.close(reader.fd)
 
 
+def test_the_shipped_draft_vocabulary_is_a_ranked_list_of_distinct_ids():
+    path = os.path.join(os.path.dirname(gguf_qwen4.__file__), gguf_qwen4._DRAFT_VOCAB)
+    ids = np.fromfile(path, dtype="<u4")
+    assert ids.size == gguf_qwen4.DRAFT_HEAD_ROWS == np.unique(ids).size
+    assert int(ids.max()) < 248320          # Qwen4-35B-A3B's output rows
+
+
 mx = pytest.importorskip("mlx.core")
 qwen4_exp = pytest.importorskip("mlx_lm.models.qwen4_exp")
 
-from test_engine_qwen4 import _KV, _engine, _ids, _text_config  # noqa: E402
+from test_engine_qwen4 import _KV, VOCAB, _engine, _ids, _text_config  # noqa: E402
 
 
 def _model():
@@ -98,3 +105,126 @@ def test_drafting_on_the_fastpath_emits_stock_serial_tokens(right, bits, monkeyp
         _KV["bits"], _KV["mtp"] = None, False
     assert list(stats.gen_ids) == truth
     assert stats.draft_proposed > 0
+
+
+# ------------------------------------------------------------- the draft head
+
+def _gguf_head(model):
+    """`model` with its output matrix in GGUF blocks (Q8_0), as a real file has it."""
+    from gguf import GGMLQuantizationType, quants
+
+    from chad import gguf_pack
+
+    w = np.asarray(model.lm_head.weight.astype(mx.float32))
+    raw = quants.quantize(w, GGMLQuantizationType.Q8_0)
+    GGUFLinear, _ = gguf_pack._module_classes()
+    model.lm_head = GGUFLinear(mx.array(raw), GGMLQuantizationType.Q8_0.value, w.shape[1])
+    return model
+
+
+def _ranked(rows: int) -> np.ndarray:
+    return np.random.default_rng(5).permutation(VOCAB)[:rows].astype(np.uint32)
+
+
+def test_the_draft_head_scores_its_rows_and_learns_a_missing_token():
+    model = _gguf_head(_model())
+    full = model.lm_head
+    ranked = _ranked(40)
+    head = gguf_qwen4.DraftHead(full, ranked, rows=40, extra=2, refresh_every=3)
+    assert len(head) == 40
+    h = mx.random.normal((1, 1, full.in_dims), key=mx.random.key(1)).astype(mx.bfloat16)
+    want = np.asarray(full(h).reshape(-1).astype(mx.float32))
+    got = np.asarray(head.logits(h).astype(mx.float32))
+    np.testing.assert_array_equal(got[ranked], want[ranked])
+    outside = np.setdiff1d(np.arange(VOCAB), ranked)
+    assert np.isneginf(got[outside]).all()
+    assert int(head.argmax(h)) == int(ranked[np.argmax(want[ranked])])
+
+    # A committed token the slice lacks is in it from the next rebuild on: at once
+    # when forced (a turn's start), otherwise after `refresh_every` rounds.
+    missing = int(outside[0])
+    head.note(missing)
+    head.note(int(ranked[0]))               # already there: nothing to do
+    head.refresh()
+    assert len(head) == 40                  # not due yet
+    head.refresh()
+    head.refresh()
+    assert len(head) == 41
+    got = np.asarray(head.logits(h).astype(mx.float32))
+    assert got[missing] == want[missing]
+    head.note(int(outside[1]))
+    head.refresh(force=True)
+    assert len(head) == 42
+
+    # The session's extra rows are bounded (two here): the oldest goes first.
+    head.note(int(outside[2]))
+    head.refresh(force=True)
+    assert len(head) == 42
+    got = np.asarray(head.logits(h).astype(mx.float32))
+    assert np.isneginf(got[missing]) and np.isfinite(got[outside[2]])
+
+
+def test_no_draft_head_without_gguf_blocks_or_on_request():
+    stock = _model()                        # a float output matrix
+    assert gguf_qwen4.draft_head(stock) is None
+    model = _gguf_head(_model())
+    assert gguf_qwen4.draft_head(model, rows=0) is None
+    # The shipped list ranks a 248k vocabulary: it does not fit this one.
+    assert gguf_qwen4.draft_head(model) is None
+
+
+def test_the_compiled_draft_step_is_the_blocks_own(monkeypatch):
+    """`draft_step` through the two compiled calls against the stock block and head,
+    on caches that read the same prompt, over a chain of drafts."""
+    monkeypatch.delenv("CHAD_NO_FASTPATH", raising=False)
+    _KV["bits"], _KV["mtp"] = None, True
+    try:
+        stock, fast = _engine(_model()), _engine(_model())
+        assert gguf_qwen4.install_fastpath(fast.model)
+        assert type(fast.model.model.mtp.block).__name__.startswith("Fast")
+        prompt = _ids(48, 6)
+        out = []
+        for eng in (stock, fast):
+            eng._prefill(prompt, chunk=len(prompt))
+            mtp, embed = eng.model.model.mtp, eng.model.model.embed_tokens
+            rows, residual = eng._cache[-2], eng._cache[-1][0]
+            hidden = []
+            for tok in (9, 21, 40):
+                residual, h = mtp.draft_step(embed, mx.array([[tok]], dtype=mx.uint32),
+                                             residual, rows)
+                hidden.append(np.asarray(h.astype(mx.float32)))
+            assert [m.offset for m in rows.caches] == [len(prompt) + 3] * 2
+            out.append(np.stack(hidden))
+    finally:
+        _KV["bits"], _KV["mtp"] = None, False
+    np.testing.assert_allclose(out[1], out[0], rtol=0, atol=2e-3)
+
+
+@pytest.mark.parametrize("temp", [0.0, 1.0], ids=["greedy", "sampled"])
+def test_drafting_over_a_slice_of_the_vocabulary_keeps_the_output(temp, monkeypatch):
+    """The real drafter picking from half the output matrix: greedy output is plain
+    decoding's, sampled decoding keeps one cache row per ledger token, and the
+    tokens the slice lacked are learned."""
+    from test_engine_qwen4 import BUDGET, _generating_engine, _leaves, _plain_ids
+
+    monkeypatch.delenv("CHAD_NO_FASTPATH", raising=False)
+    _KV["bits"], _KV["mtp"] = None, True
+    try:
+        prompt = _ids(BUDGET + 5, seed=41)
+        truth = _plain_ids(_gguf_head(_model()), prompt, 24)
+        model = _gguf_head(_model())
+        assert gguf_qwen4.install_fastpath(model)
+        eng = _generating_engine(model, eos=[7])
+        eng._draft_head = gguf_qwen4.DraftHead(model.lm_head, _ranked(VOCAB // 2),
+                                               rows=VOCAB // 2, refresh_every=2)
+        if temp:
+            eng.temp, eng.top_k, eng.top_p = temp, 20, 0.95
+        _, stats = eng.generate(list(prompt), max_tokens=24)
+        rows = [c.offset for c in eng._attention_leaves()]
+        assert rows == [len(eng._cached_ids)] * _leaves(), (rows, len(eng._cached_ids))
+    finally:
+        _KV["bits"], _KV["mtp"] = None, False
+    assert stats.draft_proposed > 0
+    if not temp:
+        assert list(stats.gen_ids) == truth
+        assert len(eng._draft_head) > VOCAB // 2

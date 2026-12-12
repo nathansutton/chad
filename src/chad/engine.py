@@ -540,9 +540,12 @@ class Engine:
     # model, and further when fed its own output. It drives the same verified
     # speculation as DFlash2 (_generate_spec), so output is distributed as plain
     # decoding at any temp. CHAD_NO_MTP leaves the block unloaded; CHAD_MTP_DRAFT
-    # caps how many tokens a round drafts (llama.cpp's default is 3).
+    # caps how many tokens a round drafts. The cap is the policy's own (7): the
+    # width policy picks each round's depth from the acceptance and the round costs
+    # it measures, so text the block drafts well runs deep and the rest stays
+    # shallow. (llama.cpp drafts a fixed 3.)
     mtp: bool = True
-    mtp_num_draft: int = 3
+    mtp_num_draft: int = 7
     # Per-round verified-width schedule (mlx_dflash.block_policy): the block
     # is drafted whole either way; this picks how many of its proposals to
     # verify from recent acceptance and the measured round-cost ladder. ON,
@@ -585,6 +588,9 @@ class Engine:
     # True when the loaded Qwen4 carries its MTP block: the cache list then ends with
     # the block's pair and the held residual (gguf_qwen4.make_mtp_cache).
     _mtp: bool = field(init=False, default=False)
+    # Qwen4's draft head (gguf_qwen4.DraftHead): the slice of the output matrix a
+    # draft scores, or None to score all of it. CHAD_MTP_HEAD sets its rows; 0 is none.
+    _draft_head: Any = field(init=False, default=None)
     _cache: Any = field(init=False, default=None)
     _cached_ids: list = field(init=False, default_factory=list)
     # Token ids generated in the CURRENT turn, for the presence penalty. Reset at
@@ -811,6 +817,9 @@ class Engine:
             # Mac has no room for a second drafter.
             self.dflash = False
             self.mtp_num_draft = max(0, config.env_int("CHAD_MTP_DRAFT", self.mtp_num_draft))
+            if self._mtp and self.mtp_num_draft > 0:
+                self._draft_head = gguf_qwen4.draft_head(
+                    self.model, config.env_int("CHAD_MTP_HEAD", gguf_qwen4.DRAFT_HEAD_ROWS))
             self._dflash_ladder = list(_MTP_ROUND_COSTS)
             return
         if gguf_pack.is_gguf_pack(cfg):
@@ -3242,11 +3251,12 @@ class _DFlashDrafter:
 
 
 # Seed for the MTP round-cost ladder: T(d) / T(0) for a round that drafts d tokens.
-# From an M1 (8 of the 40 layers, scaled to 40): a verify of d + 1 rows costs 1.17x,
-# 1.24x, 1.36x a one-token step at d = 1..3 (experts read in place, compiled bodies),
-# and each draft about 0.11x (one layer and the output matrix). The policy re-prices
-# every depth from the rounds it runs.
-_MTP_ROUND_COSTS = (1.0, 1.3, 1.5, 1.7, 1.9, 2.1, 2.3, 2.5)
+# From an M1 (8 of the 40 layers, each part timed at widths 1..8 and scaled to 40):
+# a verify of d + 1 rows costs about 1.10 + 0.14 d one-token steps (the first extra
+# row also moves the output matrix to its wider kernel), and each draft about 0.04
+# (one layer and a 32k-row slice of the output matrix). The policy re-prices every
+# depth from the rounds it runs.
+_MTP_ROUND_COSTS = (1.0, 1.28, 1.46, 1.64, 1.82, 2.0, 2.18, 2.36)
 
 
 class _MTPDrafter:
@@ -3266,6 +3276,8 @@ class _MTPDrafter:
         self.embed = embed
         self.logits = logits_fn
         self.mtp = eng.model.model.mtp
+        # A slice of the output matrix to draft over (None: all of it).
+        self.head = eng._draft_head
         self.cap = max(0, min(int(eng.mtp_num_draft), mlx_dflash.WidthPolicy.MAX_DEPTH))
         self.policy = mlx_dflash.block_policy(self.cap, eng._dflash_ladder)
 
@@ -3274,7 +3286,8 @@ class _MTPDrafter:
         yield
 
     def start_turn(self):
-        pass
+        if self.head is not None:
+            self.head.refresh(force=True)
 
     def depth(self) -> int:
         return self.policy.depth()
@@ -3293,24 +3306,37 @@ class _MTPDrafter:
             # Nothing read yet: the first position pairs with zeros, as in the
             # model's own forward.
             residual = mx.zeros((1, 1, self.mtp.d * self.mtp.hc), dtype=self.embed.dtype)
+        head = self.head
+        if head is not None:
+            # The pending token is the one the last verify chose itself: the only
+            # kind a slice of the vocabulary can have missed.
+            head.note(y_val)
+            head.refresh()
         token = mx.array([[y_val]], dtype=mx.uint32)
         ids, q_rows = [], []
         for _ in range(k):
-            residual = self.mtp(self.embed(token), residual, rows)
-            logits = self.logits(self.mtp.head(residual))[0, -1]
+            residual, hidden = self.mtp.draft_step(self.embed, token, residual, rows)
             if eng.temp > 0:
                 # Sampled from the block's own distribution under the engine's
                 # filters; the verify's rejection test corrects q to the target's p.
+                # Over a slice, q is zero outside it: those tokens are never
+                # proposed, and the residual resample still reaches them.
+                logits = (head.logits(hidden) if head is not None
+                          else self.logits(hidden)[0, -1])
                 scaled = eng._spec_scaled(logits)
                 q_rows.append(mx.softmax(scaled, axis=-1))
                 tid = mx.random.categorical(scaled, key=rng.split())
+            elif head is not None:
+                tid = head.argmax(hidden)
             else:
-                tid = mx.argmax(logits)
+                tid = mx.argmax(self.logits(hidden)[0, -1])
             ids.append(tid)
             token = tid.reshape(1, 1).astype(mx.uint32)
         # The drafted rows are not context: the verify writes the real ones.
         for member in rows.caches:
             member.offset -= k
+        # Start the chain now: the GPU drafts while the verify's graph is built.
+        mx.async_eval(*ids)
         return ids, q_rows
 
     def reconcile(self, k, n_acc, y_val, draft, hid, fused):
