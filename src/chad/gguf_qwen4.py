@@ -764,6 +764,7 @@ def install_fastpath(model: "nn.Module") -> bool:
         if getattr(base, "_chad_fast", False):
             continue
         hc_mlp, mlp = layer.mlp_hyper_connection, layer.mlp
+        _fuse_gate_up(mlp.shared_expert)
 
         def mlp_body(h, hc_mlp=hc_mlp, mlp=mlp):
             x, inject = hc_mlp(h)
@@ -781,6 +782,45 @@ def install_fastpath(model: "nn.Module") -> bool:
             layer._inject_fast = mx.compile(_inject)
         layer.__class__ = _fast_layer_class(base)
     return True
+
+
+def _fuse_gate_up(mlp: "nn.Module") -> None:
+    """Give the shared expert one gate|up projection for decode widths: two
+    512-row matvecs on the same input become one of 1024 rows (one launch, twice
+    the rows in flight). Each row's result is the same either way. `gate_proj` and
+    `up_proj` become views of the fused weight, so no memory is added; wider
+    inputs keep the two projections."""
+    gate, up = mlp.gate_proj, mlp.up_proj
+    if not (gguf_pack.is_gguf_linear(gate) and gguf_pack.is_gguf_linear(up)):
+        return
+    try:
+        fused = gguf_pack.fuse_rows([gate, up])
+    except ValueError:              # the two roles are stored in different formats
+        return
+    n = gate.out_dims
+    mlp.gate_proj = gguf_pack.row_slice(fused, 0, n)
+    mlp.up_proj = gguf_pack.row_slice(fused, n, 2 * n)
+    mlp.gate_up = fused
+    mlp.__class__ = _fused_mlp_class(type(mlp))
+
+
+_FUSED_MLP: dict = {}
+
+
+def _fused_mlp_class(base: type) -> type:
+    cls = _FUSED_MLP.get(base)
+    if cls is None:
+        import mlx.core as mx
+        import mlx.nn as nn
+
+        def __call__(self, x):
+            if x.shape[-2] > FAST_MAX_TOKENS:
+                return base.__call__(self, x)
+            gate, up = mx.split(self.gate_up(x), [self.gate_proj.out_dims], axis=-1)
+            return self.down_proj(nn.silu(gate) * up)
+        cls = type(base.__name__, (base,), {"__call__": __call__})
+        _FUSED_MLP[base] = cls
+    return cls
 
 
 _FAST_CLASSES: dict = {}
