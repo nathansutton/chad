@@ -541,6 +541,10 @@ class Engine:
     # A chat-template default the loaded weights need overridden (the Prism pack's
     # template says xhigh where the shipped model's says medium); None = the template's.
     reasoning_effort_default: Optional[str] = field(init=False, default=None)
+    # The efforts the loaded model's template accepts, when its loader knows them
+    # (None: unchecked). The agent drops a setting outside them instead of letting
+    # every render raise.
+    reasoning_efforts: Optional[tuple] = field(init=False, default=None)
     _cache: Any = field(init=False, default=None)
     _cached_ids: list = field(init=False, default_factory=list)
     # Token ids generated in the CURRENT turn, for the presence penalty. Reset at
@@ -728,7 +732,15 @@ class Engine:
             return
         # A GGUF model directory names a file of llama.cpp blocks; mlx-lm would find
         # no safetensors at all. chad's own loader keeps the blocks as they are.
-        from . import gguf_pack
+        from . import gguf_pack, gguf_qwen4
+        if gguf_qwen4.is_pack(cfg):
+            self.model = gguf_qwen4.load_dir(str(model_path), cfg)
+            self.reasoning_effort_default = gguf_qwen4.REASONING_EFFORT_DEFAULT
+            self.reasoning_efforts = gguf_qwen4.REASONING_EFFORTS
+            # Qwen4 drafts with its own MTP head (to come), never DFlash: memory on a
+            # 24 GB Mac has no room for a second drafter.
+            self.dflash = False
+            return
         if gguf_pack.is_gguf_pack(cfg):
             if override:
                 cfg = {**cfg, "text_config": {**cfg["text_config"], **override}}

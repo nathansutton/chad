@@ -427,6 +427,9 @@ def materialize(gguf_path: str, cache_root: Optional[str] = None,
     finds whole tokenizer files."""
     import gguf
 
+    from . import gguf_qwen4
+    if gguf_qwen4.is_qwen4_file(gguf_path):
+        return gguf_qwen4.materialize(gguf_path, cache_root, donor_dir)
     gguf_path = os.path.abspath(gguf_path)
     st = os.stat(gguf_path)
     stamp = {"file": gguf_path, "size": st.st_size, "mtime_ns": st.st_mtime_ns,

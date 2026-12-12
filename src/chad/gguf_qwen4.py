@@ -29,6 +29,9 @@ deltanet's gated one, which is mlx-lm's own convention.
 The MTP block (the last `blk.N`) is not read yet.
 """
 
+import hashlib
+import json
+import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
@@ -43,10 +46,36 @@ if TYPE_CHECKING:  # mlx is imported lazily inside the functions so the module l
 _ARCH = "qwen4exp"
 # The per-layer n-gram table, alone in the file's second split.
 _PLE_TABLE = "per_layer_token_embd.weight"
-# Projections with fewer output rows than this load as plain bf16 `nn.Linear`s: the
-# deltanet's per-head gates and the shared-expert gate are a few dozen rows, too few
-# to occupy a fused kernel and a few hundred KB each when expanded.
-_DENSE_ROWS = 256
+
+# The tokenizer and chat template: Qwen's `tokenizer-compat/` (tokenizer.json + jinja),
+# which renders the same text as Qwen's reference encoder. The reference tokenizer
+# itself is remote code (tiktoken); the compat one differs only where message content
+# spells a control token, which every Qwen chad has shipped already shares.
+TOKENIZER_DONOR = "Qwen/Qwen4-35B-A3B"
+_DONOR_SUBFOLDER = "tokenizer-compat"
+_TOKENIZER_FILES = ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja")
+# The template's own default (high) is the one chad keeps: None passes no effort.
+REASONING_EFFORT_DEFAULT: Optional[str] = None
+# The levels the template accepts; it raises a TemplateError on any other (the 27B's
+# `medium` included).
+REASONING_EFFORTS = ("off", "low", "high", "xhigh")
+
+# Bump when what `materialize()` writes changes; it is part of the directory's name.
+_SCHEMA = 1
+_KEY = "chad_gguf_qwen4"
+
+
+def is_pack(config: dict) -> bool:
+    """True for a model directory `materialize()` built around a Qwen4 GGUF."""
+    return _KEY in config
+
+
+def is_qwen4_file(path: str) -> bool:
+    """True when the GGUF at `path` declares this loader's architecture. Reads only
+    the header (gguf-py memory-maps the file)."""
+    import gguf
+    arch = gguf.GGUFReader(path).fields.get("general.architecture")
+    return arch is not None and arch.contents() == _ARCH
 
 
 @dataclass(frozen=True)
@@ -439,6 +468,74 @@ def table_path(gguf_path: str) -> str:
         raise ValueError(f"{gguf_path}: expected the first file of a split GGUF "
                          "(…-00001-of-00002.gguf); its table is in the second")
     return f"{m[1]}-{int(m[2]):05d}-of-{m[2]}.gguf"
+
+
+def _stamp(path: str) -> dict:
+    # A symlink (the table shared between quants) is stamped as its target.
+    st = os.stat(path)
+    return {"file": os.path.abspath(path), "size": st.st_size, "mtime_ns": st.st_mtime_ns}
+
+
+def materialize(gguf_path: str, cache_root: Optional[str] = None,
+                donor_dir: Optional[str] = None) -> str:
+    """Build (once) the model directory the engine loads a Qwen4 GGUF through; return
+    it. The same contract as `gguf_pack.materialize` (no weights; a config naming the
+    files, the donor's tokenizer files; a name that hashes both files' stamps, so a
+    replaced file never inherits warm-prefix checkpoints), for the first split and the
+    n-gram table beside it."""
+    import gguf
+
+    gguf_path = os.path.abspath(gguf_path)
+    table = table_path(gguf_path)
+    stamp = {**_stamp(gguf_path), "table": _stamp(table), "schema": _SCHEMA}
+    digest = hashlib.sha256(json.dumps(stamp, sort_keys=True).encode()).hexdigest()[:12]
+    root = cache_root or os.path.join(os.path.expanduser("~/.cache/chad"), "gguf")
+    stem = os.path.splitext(os.path.basename(gguf_path))[0]
+    out = os.path.join(root, f"{stem}-{digest}")
+    cfg_path = os.path.join(out, "config.json")
+    if os.path.isfile(cfg_path):
+        return out
+    if donor_dir is None:
+        from huggingface_hub import snapshot_download
+        donor_dir = os.path.join(
+            snapshot_download(TOKENIZER_DONOR,
+                              allow_patterns=[f"{_DONOR_SUBFOLDER}/{f}" for f in _TOKENIZER_FILES]),
+            _DONOR_SUBFOLDER)
+    if not os.path.isfile(os.path.join(donor_dir, "tokenizer.json")):
+        raise ValueError(f"tokenizer donor {donor_dir} has no tokenizer.json")
+    g = read_geometry(gguf.GGUFReader(gguf_path))
+    os.makedirs(out, exist_ok=True)
+    for name in _TOKENIZER_FILES:
+        src = os.path.join(donor_dir, name)
+        if os.path.isfile(src):
+            gguf_pack._place(src, os.path.join(out, name))
+    from importlib.metadata import version
+    config = {
+        "model_type": "qwen4_moe",
+        "architectures": ["Qwen4MoeForConditionalGeneration"],
+        "transformers_version": version("transformers"),
+        "tie_word_embeddings": False,
+        # Generation stops on <|im_end|> and <|endoftext|>.
+        "eos_token_id": [g.eos, g.ple_eos],
+        "text_config": text_config(g),
+        _KEY: stamp,
+    }
+    tmp = f"{cfg_path}.{os.getpid()}.tmp"
+    with open(tmp, "w") as f:
+        json.dump(config, f, indent=1)
+    os.replace(tmp, cfg_path)
+    log.info("Qwen4 GGUF model directory built at %s for %s", out, gguf_path)
+    return out
+
+
+def load_dir(model_path: str, config: Optional[dict] = None) -> "nn.Module":
+    """The model for a directory `materialize()` built: the engine's entry point."""
+    if config is None:
+        with open(os.path.join(model_path, "config.json")) as f:
+            config = json.load(f)
+    if not is_pack(config):
+        raise ValueError(f"{model_path} is not a Qwen4 GGUF model directory")
+    return load(config[_KEY]["file"], config[_KEY]["table"]["file"])
 
 
 def load(gguf_path: str, table: Optional[str] = None,

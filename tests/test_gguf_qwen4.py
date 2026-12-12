@@ -130,3 +130,127 @@ def test_cpu_fallback_matches_the_numpy_reference():
     ref = x @ gguf.quants.dequantize(raw, q8).reshape(16, 64).T
     out = np.asarray(mlx_gguf.matmul(mx.array(x), mx.array(raw), int(q8), 64))
     assert np.allclose(out, ref, atol=1e-4)
+
+
+# ---------------------------------------------------------------- model directory
+
+def _write_header_pair(tmp_path, g: gguf_qwen4.Geometry) -> str:
+    """A Qwen4 GGUF split pair with a full header and a token table, nothing else:
+    what `materialize()` reads. Returns the first split's path."""
+    a = "qwen4exp."
+    first = str(tmp_path / "q-00001-of-00002.gguf")
+    wr = gguf.GGUFWriter(first, "qwen4exp")
+    for key, v in {
+        "block_count": g.n_layers + 1, "nextn_predict_layers": 1,
+        "context_length": g.context, "embedding_length": g.hidden,
+        "attention.head_count": g.n_heads, "attention.head_count_kv": g.n_kv_heads,
+        "attention.key_length": g.head_dim, "ssm.conv_kernel": g.conv_kernel,
+        "ssm.state_size": g.k_head_dim, "ssm.group_count": g.k_heads,
+        "ssm.time_step_rank": g.v_heads, "ssm.inner_size": g.v_heads * g.v_head_dim,
+        "rope.dimension_count": g.rope_dims, "expert_count": g.experts,
+        "expert_used_count": g.experts_used, "expert_feed_forward_length": g.expert_ff,
+        "expert_shared_feed_forward_length": g.shared_ff, "hyper_connection.count": g.hc,
+        "hyper_connection.low_rank": g.hc_rank, "attention.indexer.head_count": g.idx_heads,
+        "attention.indexer.key_length": g.idx_head_dim, "attention.indexer.top_k": g.idx_budget,
+        "ple.ngram_size": g.ngram, "ple.heads_per_ngram": g.heads_per_ngram,
+        "ple.conv_kernel": g.ple_conv_kernel, "ple.eos_token_id": g.ple_eos,
+        "embedding_length_per_layer_input": g.ple_row_dim,
+    }.items():
+        wr.add_uint32(a + key, v)
+    wr.add_float32(a + "rope.freq_base", g.rope_theta)
+    wr.add_float32(a + "attention.layer_norm_rms_epsilon", g.rms_eps)
+    wr.add_array(a + "rope.dimension_sections", list(g.rope_sections))
+    wr.add_array(a + "attention.recurrent_layers",
+                 [t == "linear_attention" for t in g.layer_types] + [False])
+    wr.add_array(a + "attention.compress_ratios",
+                 [0 if t == "linear_attention" else g.idx_ratio for t in g.layer_types]
+                 + [g.idx_ratio])
+    for key, v in (("ple.layers", g.ple_layers), ("ple.layer_multipliers", g.ple_multipliers),
+                   ("ple.head_offsets", g.ple_offsets), ("ple.head_vocab_sizes", g.ple_sizes)):
+        wr.add_array(a + key, list(v))
+    wr.add_uint32("tokenizer.ggml.eos_token_id", g.eos)
+    wr.add_tensor("token_embd.weight", np.zeros((g.vocab, g.hidden), dtype=np.float32))
+    wr.write_header_to_file()
+    wr.write_kv_data_to_file()
+    wr.write_tensors_to_file()
+    wr.close()
+    (tmp_path / "q-00002-of-00002.gguf").write_bytes(b"table")
+    return first
+
+
+@pytest.fixture
+def donor(tmp_path):
+    d = tmp_path / "donor"
+    d.mkdir()
+    for f in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja"):
+        (d / f).write_text("{}")
+    return str(d)
+
+
+def test_header_reads_back_and_the_mtp_block_is_not_a_layer(tmp_path):
+    g = _geometry()
+    path = _write_header_pair(tmp_path, g)
+    import dataclasses
+    # Header floats are float32.
+    want = dataclasses.replace(g, rms_eps=float(np.float32(g.rms_eps)))
+    assert gguf_qwen4.read_geometry(gguf.GGUFReader(path)) == want
+    assert gguf_qwen4.is_qwen4_file(path)
+
+
+def test_gguf_pack_routes_a_qwen4_file_to_its_own_directory(tmp_path, donor):
+    path = _write_header_pair(tmp_path, _geometry())
+    out = gguf_pack.materialize(path, cache_root=str(tmp_path / "cache"), donor_dir=donor)
+    import json
+    cfg = json.loads((tmp_path / "cache" / out.split("/")[-1] / "config.json").read_text())
+    assert gguf_qwen4.is_pack(cfg) and not gguf_pack.is_gguf_pack(cfg)
+    assert cfg["model_type"] == "qwen4_moe"
+    assert cfg["eos_token_id"] == [7, 5]
+    assert cfg["chad_gguf_qwen4"]["table"]["file"].endswith("q-00002-of-00002.gguf")
+    for f in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja"):
+        assert (tmp_path / "cache" / out.split("/")[-1] / f).is_file()
+    # Built once: the second call returns the same directory.
+    assert gguf_pack.materialize(path, cache_root=str(tmp_path / "cache"), donor_dir=donor) == out
+
+
+def test_a_replaced_table_gets_its_own_directory(tmp_path, donor):
+    import os
+    path = _write_header_pair(tmp_path, _geometry())
+    a = gguf_qwen4.materialize(path, cache_root=str(tmp_path / "c"), donor_dir=donor)
+    table = tmp_path / "q-00002-of-00002.gguf"
+    table.write_bytes(b"another table")
+    os.utime(table, ns=(1, 1))
+    b = gguf_qwen4.materialize(path, cache_root=str(tmp_path / "c"), donor_dir=donor)
+    assert a != b
+
+
+def test_an_effort_the_template_rejects_falls_back_to_its_default():
+    from types import SimpleNamespace
+
+    from chad.agent import Agent
+    engine = SimpleNamespace(reasoning_effort_default=None,
+                             reasoning_efforts=gguf_qwen4.REASONING_EFFORTS)
+    agent = SimpleNamespace(reasoning_effort="medium", engine=engine)
+    assert Agent._template_extra(agent) == {}            # type: ignore[arg-type]
+    agent.reasoning_effort = "low"
+    assert Agent._template_extra(agent) == {"reasoning_effort": "low"}  # type: ignore[arg-type]
+    # A model whose loader names no levels passes any setting through, as before.
+    agent.engine = SimpleNamespace(reasoning_effort_default=None)
+    agent.reasoning_effort = "medium"
+    assert Agent._template_extra(agent) == {"reasoning_effort": "medium"}  # type: ignore[arg-type]
+
+
+def test_effort_follows_thinking_on_qwen4():
+    """The Qwen4 template raises on enable_thinking=False with an effort, and on
+    enable_thinking=True with `off`: neither may reach it."""
+    from types import SimpleNamespace
+
+    from chad.agent import Agent
+    engine = SimpleNamespace(reasoning_effort_default=None,
+                             reasoning_efforts=gguf_qwen4.REASONING_EFFORTS)
+    agent = SimpleNamespace(reasoning_effort="xhigh", engine=engine, thinking=True)
+    assert Agent._template_extra(agent) == {"reasoning_effort": "xhigh"}  # type: ignore[arg-type]
+    assert Agent._template_extra(agent, False) == {}                      # type: ignore[arg-type]
+    agent.reasoning_effort = "off"
+    assert Agent._template_extra(agent) == {}                             # type: ignore[arg-type]
+    agent.thinking = False
+    assert Agent._template_extra(agent) == {}                             # type: ignore[arg-type]
