@@ -30,6 +30,7 @@ memory: copying them into threadgroup memory at kernel start, as llama.cpp's ker
 measured flat to slightly slower on every format here (M4 Pro).
 """
 
+import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional, Protocol, Union, cast
 
@@ -454,6 +455,10 @@ def row_bytes(qtype: int, k: int) -> int:
     return k // fmt.block_values * fmt.block_bytes
 
 
+# The CPU fallback decodes at least this many rows per thread.
+_CPU_ROWS = 2048
+
+
 def _on_metal() -> bool:
     """True where the Metal kernels can run. Elsewhere (Linux, mlx[cpu]) every entry
     point falls back to gguf-py's numpy decoders: slow, but the same numbers, which is
@@ -468,8 +473,21 @@ def _dequantize_cpu(w: "mx.array", qtype: int, k: int, dtype: "mx.Dtype") -> "mx
     from gguf import GGMLQuantizationType
     from gguf.quants import dequantize as np_dequantize
     raw = np.asarray(w)
-    vals = np_dequantize(raw.reshape(-1), GGMLQuantizationType(qtype))
-    return mx.array(vals.reshape(raw.shape[0], k)).astype(dtype)
+    kind = GGMLQuantizationType(qtype)
+    rows = raw.shape[0]
+    if rows < 2 * _CPU_ROWS:
+        vals = np_dequantize(raw.reshape(-1), kind)
+    else:
+        # numpy releases the GIL inside the decoders' array ops, so slices of rows
+        # decode side by side: a whole expert tensor is over a hundred thousand rows.
+        from concurrent.futures import ThreadPoolExecutor
+        step = max(_CPU_ROWS, -(-rows // (os.cpu_count() or 1)))
+        with ThreadPoolExecutor() as pool:
+            parts = list(pool.map(
+                lambda i: np_dequantize(raw[i:i + step].reshape(-1), kind).reshape(-1),
+                range(0, rows, step)))
+        vals = np.concatenate(parts)
+    return mx.array(vals.reshape(rows, k)).astype(dtype)
 
 
 def dequantize(w: "mx.array", qtype: int, k: int, dtype: "mx.Dtype") -> "mx.array":

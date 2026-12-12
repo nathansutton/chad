@@ -22,7 +22,7 @@ def _geometry(**kw) -> gguf_qwen4.Geometry:
         ple_eos=5, ple_row_dim=16, ple_multipliers=(3, 5, 7), ple_offsets=(0, 11, 24, 41),
         ple_sizes=(11, 13, 17, 19))
     base.update(kw)
-    return gguf_qwen4.Geometry(**base)  # type: ignore[arg-type]
+    return gguf_qwen4.Geometry(**base)
 
 
 # Every per-layer name in Unsloth's Qwen4-35B-A3B GGUF (UD-Q4_K_XL and UD-IQ2_M).
@@ -86,7 +86,7 @@ def test_value_heads_reuse_the_27b_permutation():
     gguf_pack's permutations, which read only the head fields, apply to this
     geometry."""
     g = _geometry()
-    order = gguf_pack.v_head_order(g, 1)  # type: ignore[arg-type]
+    order = gguf_pack.v_head_order(g, 1)
     per_k = g.v_heads // g.k_heads
     tiled = np.arange(g.v_heads).reshape(per_k, g.k_heads).T.reshape(-1)
     assert np.array_equal(order, tiled)
@@ -229,14 +229,15 @@ def test_an_effort_the_template_rejects_falls_back_to_its_default():
     from chad.agent import Agent
     engine = SimpleNamespace(reasoning_effort_default=None,
                              reasoning_efforts=gguf_qwen4.REASONING_EFFORTS)
-    agent = SimpleNamespace(reasoning_effort="medium", engine=engine)
-    assert Agent._template_extra(agent) == {}            # type: ignore[arg-type]
+    agent = SimpleNamespace(reasoning_effort="medium", engine=engine, thinking=True,
+                            _effort_warned=False)
+    assert Agent._template_extra(agent) == {}
     agent.reasoning_effort = "low"
-    assert Agent._template_extra(agent) == {"reasoning_effort": "low"}  # type: ignore[arg-type]
+    assert Agent._template_extra(agent) == {"reasoning_effort": "low"}
     # A model whose loader names no levels passes any setting through, as before.
-    agent.engine = SimpleNamespace(reasoning_effort_default=None)
+    agent.engine = SimpleNamespace(reasoning_effort_default=None, reasoning_efforts=None)
     agent.reasoning_effort = "medium"
-    assert Agent._template_extra(agent) == {"reasoning_effort": "medium"}  # type: ignore[arg-type]
+    assert Agent._template_extra(agent) == {"reasoning_effort": "medium"}
 
 
 def test_effort_follows_thinking_on_qwen4():
@@ -247,10 +248,64 @@ def test_effort_follows_thinking_on_qwen4():
     from chad.agent import Agent
     engine = SimpleNamespace(reasoning_effort_default=None,
                              reasoning_efforts=gguf_qwen4.REASONING_EFFORTS)
-    agent = SimpleNamespace(reasoning_effort="xhigh", engine=engine, thinking=True)
-    assert Agent._template_extra(agent) == {"reasoning_effort": "xhigh"}  # type: ignore[arg-type]
-    assert Agent._template_extra(agent, False) == {}                      # type: ignore[arg-type]
+    agent = SimpleNamespace(reasoning_effort="xhigh", engine=engine, thinking=True,
+                            _effort_warned=False)
+    assert Agent._template_extra(agent) == {"reasoning_effort": "xhigh"}
+    assert Agent._template_extra(agent, False) == {}
     agent.reasoning_effort = "off"
-    assert Agent._template_extra(agent) == {}                             # type: ignore[arg-type]
+    assert Agent._template_extra(agent) == {}
     agent.thinking = False
-    assert Agent._template_extra(agent) == {}                             # type: ignore[arg-type]
+    assert Agent._template_extra(agent) == {}
+
+
+# ---------------------------------------------------------------- expert projections
+
+def _switch_pair(rng, experts: int, out_dims: int, in_dims: int):
+    """(GGUFSwitchLinear, its float weights `[experts, out, in]`) over random Q8_0
+    blocks."""
+    mx = pytest.importorskip("mlx.core")
+    pytest.importorskip("mlx_lm.models.qwen4_exp")
+    q8 = gguf.GGMLQuantizationType.Q8_0
+    w = rng.standard_normal((experts * out_dims, in_dims)).astype(np.float32)
+    raw = gguf.quants.quantize(w, q8)
+    dense = gguf.quants.dequantize(raw, q8).reshape(experts, out_dims, in_dims)
+    switch_cls, _ = gguf_qwen4._module_classes()
+    return switch_cls(mx.array(raw.reshape(experts, out_dims, -1)), int(q8), in_dims), dense
+
+
+@pytest.mark.parametrize("tokens,dense_only", [(1, False), (2, False), (1, True),
+                                               (5, False), (40, False)])
+def test_expert_mlp_matches_the_float_experts(monkeypatch, tokens, dense_only):
+    """mlx-lm's SwitchGLU over GGUF blocks against the same experts as floats: one
+    token (the block kernel, gate/up sharing an input and down one per pick), two
+    (the block kernel with an input per pick everywhere), more (the routed experts
+    expanded; from 8 tokens on mlx-lm sorts the picks first), and the switch that
+    forces the expanded path."""
+    mx = pytest.importorskip("mlx.core")
+    moe = pytest.importorskip("mlx_lm.layers.moe")
+    if dense_only:
+        monkeypatch.setenv("CHAD_QWEN4_DENSE_EXPERTS", "1")
+    rng = np.random.default_rng(tokens)
+    experts, top_k, hidden, ff = 16, 8, 128, 128
+    glu = moe.SwitchGLU(hidden, ff, experts)
+    floats = {}
+    glu.gate_proj, floats["gate_proj"] = _switch_pair(rng, experts, ff, hidden)
+    glu.up_proj, floats["up_proj"] = _switch_pair(rng, experts, ff, hidden)
+    glu.down_proj, floats["down_proj"] = _switch_pair(rng, experts, hidden, ff)
+    x = rng.standard_normal((1, tokens, hidden)).astype(np.float32)
+    idx = np.stack([rng.permutation(experts)[:top_k] for _ in range(tokens)])[None]
+
+    out = np.asarray(glu(mx.array(x), mx.array(idx.astype(np.uint32))))
+
+    def silu(v):
+        return v / (1 + np.exp(-v))
+    want = np.zeros((1, tokens, top_k, hidden), dtype=np.float32)
+    for t in range(tokens):
+        for j, e in enumerate(idx[0, t]):
+            h = silu(floats["gate_proj"][e] @ x[0, t]) * (floats["up_proj"][e] @ x[0, t])
+            want[0, t, j] = floats["down_proj"][e] @ h
+    assert out.shape == want.shape
+    # The Metal kernels multiply in half precision; a wrong expert or row is off by
+    # the outputs' own scale (hundreds), not by a rounding.
+    assert np.abs(want).std() > 50
+    assert np.allclose(out, want, rtol=1e-2, atol=0.5), np.abs(out - want).max()

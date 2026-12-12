@@ -580,6 +580,7 @@ class Agent:
         # the template's own default, and the argument is not passed at all, so
         # templates without the knob are unaffected. See _render.
         self.reasoning_effort = config.env_str("CHAD_REASONING_EFFORT") or None
+        self._effort_warned = False   # an effort the template rejects is reported once
         # Degenerate-repetition stop (see guardrails.degenerate_tail): default ON —
         # it only fires on output that is already garbage (a literal decode loop), so
         # unlike the think-budget there is no capability trade. A/B off via env.
@@ -852,11 +853,11 @@ class Agent:
         means off, and dropped with a warning when it is `off` on a thinking one (use
         --no-think for that). Other models get the effort as before, byte for byte."""
         effort = self.reasoning_effort or self.engine.reasoning_effort_default
-        allowed = getattr(self.engine, "reasoning_efforts", None)
+        allowed = self.engine.reasoning_efforts
         if not (effort and allowed):
             return {"reasoning_effort": effort} if effort else {}
         if thinking is None:
-            thinking = getattr(self, "thinking", True)
+            thinking = self.thinking
         why = None
         if effort not in allowed:
             # e.g. the 27B's `medium` on Qwen4.
@@ -865,7 +866,7 @@ class Agent:
         elif thinking and effort == "off":
             why = "reasoning effort 'off' with thinking on; use --no-think to turn it off"
         if why is not None:
-            if not getattr(self, "_effort_warned", False):
+            if not self._effort_warned:
                 log.warning(why)
                 self._effort_warned = True
             effort = self.engine.reasoning_effort_default
