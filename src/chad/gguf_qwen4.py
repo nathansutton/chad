@@ -732,7 +732,7 @@ class _DeltaNetState(list):
 
 
 def install_fastpath(model: "nn.Module") -> bool:
-    """Compile each layer's one-token decode step, in place.
+    """Compile each layer's decode step, in place.
 
     Decode builds the whole forward in Python every token, after waiting for the
     previous token (the n-gram table needs its value on the host), so graph-building
@@ -747,7 +747,8 @@ def install_fastpath(model: "nn.Module") -> bool:
     * every layer: the MoE side (hyper-connection, router, experts, shared expert,
       inject).
 
-    Only one-token steps take it; prefill and verify widths keep the stock graph.
+    Steps of up to FAST_MAX_TOKENS take it (decode, and a speculative verify); a
+    prefill chunk keeps the stock graph.
     The PLE layer adds its n-gram embedding on the stock path first (the read
     happens on the host), then takes the compiled bodies like any deltanet layer.
     Greedy tokens were checked identical to the stock graph. CHAD_NO_FASTPATH=1
@@ -783,6 +784,10 @@ def install_fastpath(model: "nn.Module") -> bool:
 
 
 _FAST_CLASSES: dict = {}
+# The widest step the compiled bodies take: a decode step, and a speculative verify
+# (the draft plus one). Each width traces once; a prefill chunk is wider and keeps
+# the stock graph.
+FAST_MAX_TOKENS = 16
 
 
 def _fast_layer_class(base: type) -> type:
@@ -791,7 +796,7 @@ def _fast_layer_class(base: type) -> type:
         return cls
 
     def __call__(self, h, *, mask, conv_mask, cache, ids):
-        if (h.shape[1] != 1 or conv_mask is not None or cache is None
+        if (h.shape[1] > FAST_MAX_TOKENS or conv_mask is not None or cache is None
                 or getattr(cache, "lengths", None) is not None
                 or (self.layer_type == "linear_attention"
                     and (cache[0] is None or cache[1] is None))):

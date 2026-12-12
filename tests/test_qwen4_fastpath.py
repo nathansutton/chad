@@ -74,3 +74,27 @@ def test_fastpath_is_skipped_on_request(monkeypatch):
     model = _model()
     assert not gguf_qwen4.install_fastpath(model)
     assert not any(type(layer).__name__.startswith("Fast") for layer in model.model.layers)
+
+
+@pytest.mark.parametrize("right", [[True], [False], [True, True, False, True, False]],
+                         ids=["all-accepted", "all-rejected", "partial"])
+@pytest.mark.parametrize("bits", [None, 8], ids=["fp16", "q8"])
+def test_drafting_on_the_fastpath_emits_stock_serial_tokens(right, bits, monkeypatch):
+    """MTP drafting with the compiled bodies at every verify width (and the rollback
+    and re-feed that rejected drafts take) emits what stock serial decoding does."""
+    from test_engine_qwen4 import BUDGET, _generating_engine, _oracle, _plain_ids
+
+    monkeypatch.delenv("CHAD_NO_FASTPATH", raising=False)
+    _KV["bits"], _KV["mtp"] = bits, True
+    try:
+        prompt = _ids(BUDGET + 5, seed=40)
+        truth = _plain_ids(_model(), prompt, 18)
+        fast = _model()
+        assert gguf_qwen4.install_fastpath(fast)
+        eng = _generating_engine(fast, eos=[7])
+        _, stats = eng._generate_spec(list(prompt), 18, None, None,
+                                      drafter_cls=_oracle(truth, right))
+    finally:
+        _KV["bits"], _KV["mtp"] = None, False
+    assert list(stats.gen_ids) == truth
+    assert stats.draft_proposed > 0

@@ -3242,10 +3242,11 @@ class _DFlashDrafter:
 
 
 # Seed for the MTP round-cost ladder: T(d) / T(0) for a round that drafts d tokens.
-# Not measured on a Mac yet. Each draft is one layer and the output matrix; each row
-# of the verify routes its own experts, so a row costs more here than on a dense
-# model. The policy re-prices every depth from the rounds it runs.
-_MTP_ROUND_COSTS = (1.0, 1.5, 1.9, 2.3, 2.7, 3.1, 3.5, 3.9)
+# From an M1 (8 of the 40 layers, scaled to 40): a verify of d + 1 rows costs 1.17x,
+# 1.24x, 1.36x a one-token step at d = 1..3 (experts read in place, compiled bodies),
+# and each draft about 0.11x (one layer and the output matrix). The policy re-prices
+# every depth from the rounds it runs.
+_MTP_ROUND_COSTS = (1.0, 1.3, 1.5, 1.7, 1.9, 2.1, 2.3, 2.5)
 
 
 class _MTPDrafter:
