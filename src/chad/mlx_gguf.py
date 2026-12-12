@@ -231,7 +231,8 @@ static inline void deq32_iq4_nl(device const uint8_t* row, uint c, thread float*
 
 // Eight grid bytes starting at word 2*idx of an 8-wide codebook, each scaled by db and
 // negated where the sign byte has its bit set.
-static inline void gg_grid8(constant uint* grid, uint idx, uint signs, float db, thread float* v) {
+template <typename G>
+static inline void gg_grid8(G grid, uint idx, uint signs, float db, thread float* v) {
     const uchar4 g0 = as_type<uchar4>(grid[2 * idx]);
     const uchar4 g1 = as_type<uchar4>(grid[2 * idx + 1]);
     for (int k = 0; k < 4; ++k) {
@@ -243,19 +244,26 @@ static inline void gg_grid8(constant uint* grid, uint idx, uint signs, float db,
 }
 
 // IQ2_XXS: d | 8 x (u32 grid indices, u32 4x7-bit sign indices + 4-bit scale).
-static inline void deq32_iq2_xxs(device const uint8_t* row, uint c, thread float* v) {
+template <typename G, typename K>
+static inline void deq32_iq2_xxs_g(device const uint8_t* row, uint c, thread float* v,
+                                   G grid, K ksigns) {
     device const uint8_t* b = row + 66u * (c >> 3);
     const uint j = c & 7u;
     device const uint8_t* p = b + 2 + 8 * j;
     const uint aux1 = gg_u32(p + 4);
     const float db = gg_f16(b) * (0.5f + float(aux1 >> 28)) * 0.25f;
     for (int l = 0; l < 4; ++l)
-        gg_grid8(iq2xxs_grid, p[l], ksigns_iq2xs[(aux1 >> (7 * l)) & 127u], db, v + 8 * l);
+        gg_grid8(grid, p[l], ksigns[(aux1 >> (7 * l)) & 127u], db, v + 8 * l);
+}
+static inline void deq32_iq2_xxs(device const uint8_t* row, uint c, thread float* v) {
+    deq32_iq2_xxs_g(row, c, v, iq2xxs_grid, ksigns_iq2xs);
 }
 
 // IQ2_XS: d | qs[32] (u16: 9-bit grid index, 7-bit sign index) | scales[8] (nibbles,
 // one per 16 values).
-static inline void deq32_iq2_xs(device const uint8_t* row, uint c, thread float* v) {
+template <typename G, typename K>
+static inline void deq32_iq2_xs_g(device const uint8_t* row, uint c, thread float* v,
+                                   G grid, K ksigns) {
     device const uint8_t* b = row + 74u * (c >> 3);
     const uint j = c & 7u;
     const float d = gg_f16(b);
@@ -263,13 +271,18 @@ static inline void deq32_iq2_xs(device const uint8_t* row, uint c, thread float*
     for (int l = 0; l < 4; ++l) {
         const uint q = gg_u16(b + 2 + 8 * j + 2 * l);
         const float db = d * (0.5f + float((sc >> (4 * (l >> 1))) & 15u)) * 0.25f;
-        gg_grid8(iq2xs_grid, q & 511u, ksigns_iq2xs[q >> 9], db, v + 8 * l);
+        gg_grid8(grid, q & 511u, ksigns[q >> 9], db, v + 8 * l);
     }
+}
+static inline void deq32_iq2_xs(device const uint8_t* row, uint c, thread float* v) {
+    deq32_iq2_xs_g(row, c, v, iq2xs_grid, ksigns_iq2xs);
 }
 
 // IQ2_S: d | qs[32] (grid index low bytes) | signs[32] | qh[8] (2 high index bits each)
 // | scales[8].
-static inline void deq32_iq2_s(device const uint8_t* row, uint c, thread float* v) {
+template <typename G, typename K>
+static inline void deq32_iq2_s_g(device const uint8_t* row, uint c, thread float* v,
+                                   G grid, K ksigns) {
     device const uint8_t* b = row + 82u * (c >> 3);
     const uint j = c & 7u;
     const float d = gg_f16(b);
@@ -278,12 +291,16 @@ static inline void deq32_iq2_s(device const uint8_t* row, uint c, thread float* 
     for (int l = 0; l < 4; ++l) {
         const uint idx = b[2 + 4 * j + l] | (((qh >> (2 * l)) & 3u) << 8);
         const float db = d * (0.5f + float((sc >> (4 * (l >> 1))) & 15u)) * 0.25f;
-        gg_grid8(iq2s_grid, idx, b[34 + 4 * j + l], db, v + 8 * l);
+        gg_grid8(grid, idx, b[34 + 4 * j + l], db, v + 8 * l);
     }
+}
+static inline void deq32_iq2_s(device const uint8_t* row, uint c, thread float* v) {
+    deq32_iq2_s_g(row, c, v, iq2s_grid, ksigns_iq2xs);
 }
 
 // Four grid bytes of a 4-wide codebook, scaled by db, signed by the low 4 bits of signs.
-static inline void gg_grid4(constant uint* grid, uint idx, uint signs, float db, thread float* v) {
+template <typename G>
+static inline void gg_grid4(G grid, uint idx, uint signs, float db, thread float* v) {
     const uchar4 g = as_type<uchar4>(grid[idx]);
     for (int k = 0; k < 4; ++k) {
         const float a = db * float(g[k]);
@@ -293,21 +310,28 @@ static inline void gg_grid4(constant uint* grid, uint idx, uint signs, float db,
 
 // IQ3_XXS: d | qs[64] (8-bit grid indices, 4 values each) | 8 x u32 (4x7-bit sign
 // indices + 4-bit scale).
-static inline void deq32_iq3_xxs(device const uint8_t* row, uint c, thread float* v) {
+template <typename G, typename K>
+static inline void deq32_iq3_xxs_g(device const uint8_t* row, uint c, thread float* v,
+                                   G grid, K ksigns) {
     device const uint8_t* b = row + 98u * (c >> 3);
     const uint j = c & 7u;
     device const uint8_t* q = b + 2 + 8 * j;
     const uint aux = gg_u32(b + 66 + 4 * j);
     const float db = gg_f16(b) * (0.5f + float(aux >> 28)) * 0.5f;
     for (int l = 0; l < 4; ++l) {
-        const uint s = ksigns_iq2xs[(aux >> (7 * l)) & 127u];
-        gg_grid4(iq3xxs_grid, q[2 * l], s, db, v + 8 * l);
-        gg_grid4(iq3xxs_grid, q[2 * l + 1], s >> 4, db, v + 8 * l + 4);
+        const uint s = ksigns[(aux >> (7 * l)) & 127u];
+        gg_grid4(grid, q[2 * l], s, db, v + 8 * l);
+        gg_grid4(grid, q[2 * l + 1], s >> 4, db, v + 8 * l + 4);
     }
+}
+static inline void deq32_iq3_xxs(device const uint8_t* row, uint c, thread float* v) {
+    deq32_iq3_xxs_g(row, c, v, iq3xxs_grid, ksigns_iq2xs);
 }
 
 // IQ3_S: d | qs[64] | qh[8] (9th index bit) | signs[32] | scales[4] (nibbles).
-static inline void deq32_iq3_s(device const uint8_t* row, uint c, thread float* v) {
+template <typename G, typename K>
+static inline void deq32_iq3_s_g(device const uint8_t* row, uint c, thread float* v,
+                                   G grid, K ksigns) {
     device const uint8_t* b = row + 110u * (c >> 3);
     const uint j = c & 7u;
     device const uint8_t* q = b + 2 + 8 * j;
@@ -316,10 +340,13 @@ static inline void deq32_iq3_s(device const uint8_t* row, uint c, thread float* 
     const float db = gg_f16(b) * float(1u + 2u * sc);
     for (int l = 0; l < 4; ++l) {
         const uint s = b[74 + 4 * j + l];
-        gg_grid4(iq3s_grid, q[2 * l] | (((qh >> (2 * l)) & 1u) << 8), s, db, v + 8 * l);
-        gg_grid4(iq3s_grid, q[2 * l + 1] | (((qh >> (2 * l + 1)) & 1u) << 8), s >> 4, db,
+        gg_grid4(grid, q[2 * l] | (((qh >> (2 * l)) & 1u) << 8), s, db, v + 8 * l);
+        gg_grid4(grid, q[2 * l + 1] | (((qh >> (2 * l + 1)) & 1u) << 8), s >> 4, db,
                  v + 8 * l + 4);
     }
+}
+static inline void deq32_iq3_s(device const uint8_t* row, uint c, thread float* v) {
+    deq32_iq3_s_g(row, c, v, iq3s_grid, ksigns_iq2xs);
 }
 
 // Eight ternary grid values of iq1s_grid, each dl * (g + delta).
@@ -777,7 +804,7 @@ _GMV_SRC = r"""
         float4 wv[NR][8];
         for (uint r = 0; r < NR; ++r) {
             const uint row = min(row0 + r, (uint)(ND - 1));
-            DEQ(we + (size_t)row * ROWB, c, (thread float*)wv[r]);
+            DEQ(we + (size_t)row * ROWB, c, (thread float*)wv[r] GRIDS);
         }
         for (uint i = 0; i < 8; ++i) {
             const float4 xv = float4(xp[8 * c + i]);
@@ -797,6 +824,31 @@ _GMV_SRC = r"""
 """
 
 
+# The IQ formats' codebooks, by ggml type id. The expert kernel reads them from device
+# memory: each lane looks up its own entry, and divergent reads of a `constant` table
+# are serialized (an M1 runs the IQ2_S expert matvec in ~120 us this way, ~155 us
+# from `constant`; the decoded values are the same).
+_GRIDS = frozenset({16, 17, 18, 21, 22})
+_grid_arrays: dict = {}
+
+
+def _device_grid(qtype: int) -> "tuple[mx.array, mx.array]":
+    """The codebook words and the sign table of IQ format `qtype` as arrays."""
+    got = _grid_arrays.get(qtype)
+    if got is None:
+        import mlx.core as mx
+        from gguf import quants
+        cls = {16: quants.IQ2_XXS, 17: quants.IQ2_XS, 18: quants.IQ3_XXS,
+               21: quants.IQ3_S, 22: quants.IQ2_S}[qtype]
+        cls.init_grid()
+        raw = np.asarray(cls.grid).reshape(-1).astype(np.int8).view(np.uint8)
+        words = np.frombuffer(raw.tobytes(), dtype="<u4").copy()
+        signs = np.frombuffer(bytes(quants.IQ2_XXS.ksigns), dtype=np.uint8).copy()
+        got = (mx.array(words), mx.array(signs))
+        _grid_arrays[qtype] = got
+    return got
+
+
 def gather_matvec(x: "mx.array", w: "mx.array", idx: "mx.array", qtype: int,
                   k: int) -> "mx.array":
     """``out[p] = x[p] @ W[idx[p]].T`` for an expert stack ``w`` (uint8
@@ -812,8 +864,16 @@ def gather_matvec(x: "mx.array", w: "mx.array", idx: "mx.array", qtype: int,
         return mx.concatenate(rows, axis=0)
     lpr = _lanes_per_row(k)
     rows_per_tg = _MV_ROWS * _MV_SG * (32 // lpr)
-    (out,) = _kernel("gmv", _GMV_SRC, ["x", "w", "idx"], qtype)(
-        inputs=[x.reshape(picks, k), w, idx],
+    inputs = [x.reshape(picks, k), w, idx]
+    if qtype in _GRIDS:
+        kern = _kernel("gmvg", _GMV_SRC.replace("DEQ(", "DEQ_g(")
+                       .replace("GRIDS", ", grid, ksg"),
+                       ["x", "w", "idx", "grid", "ksg"], qtype)
+        inputs += list(_device_grid(qtype))
+    else:
+        kern = _kernel("gmv", _GMV_SRC.replace("GRIDS", ""), ["x", "w", "idx"], qtype)
+    (out,) = kern(
+        inputs=inputs,
         template=[("T", x.dtype), ("NR", _MV_ROWS), ("NSG", _MV_SG), ("LPR", lpr),
                   ("KD", k), ("ND", n), ("ROWB", rb)],
         output_shapes=[(picks, n)], output_dtypes=[x.dtype],
