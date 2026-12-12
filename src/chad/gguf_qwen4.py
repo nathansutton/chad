@@ -554,9 +554,21 @@ def _module_classes() -> tuple[type, type]:
             GGUFSwitchLinear._route = (indices, used, local, host)
             return used, local, host
 
+        def _gathered(self, x, indices):
+            """Each (input, expert) pick through `mlx_gguf.gather_matvec`: the expert's
+            blocks read where they lie, one matvec per pick, routing on the device."""
+            picks = indices.size
+            x = mx.broadcast_to(x.squeeze(-2), (*indices.shape, self.in_dims))
+            out = mlx_gguf.gather_matvec(x.reshape(picks, self.in_dims), self.weight,
+                                         indices, self.qtype, self.in_dims)
+            return out.reshape(*indices.shape, 1, self.out_dims)
+
         def __call__(self, x, indices, sorted_indices=False):
-            if indices.size <= _BLOCK_PICKS and not _dense_experts():
-                return self._blocks(x, indices)
+            if not _dense_experts():
+                if indices.size <= mlx_gguf.GATHER_MAX_PICKS and mlx_gguf._on_metal():
+                    return self._gathered(x, indices)
+                if indices.size <= _BLOCK_PICKS:
+                    return self._blocks(x, indices)
             used, local, host = self._routed(indices, self.n_experts)
             rb = self.weight.shape[2]
             w = self.weight[mx.array(used.astype(np.uint32))].reshape(-1, rb)
@@ -589,7 +601,8 @@ def _module_classes() -> tuple[type, type]:
         wired memory."""
 
         def __init__(self, args, *, ple_layer_index: int, table: "np.ndarray",
-                     qtype: int, g: Geometry, dtype):
+                     qtype: int, g: Geometry, dtype,
+                     source: Optional[tuple[str, int]] = None):
             # Not NGramEmbedding.__init__: it would build 16 tables of ~10M rows.
             nn.Module.__init__(self)
             self.ngram_size = args.ngram_size
@@ -602,8 +615,65 @@ def _module_classes() -> tuple[type, type]:
             self._offsets = mx.array(list(g.ple_offsets), dtype=mx.int64)
             self._table, self._qtype, self._row_dim = table, qtype, g.ple_row_dim
             self._dtype = dtype
+            # (file, byte offset of row 0): the rows are read with one pread each, side
+            # by side, instead of indexing the memory map. A row not in the page cache
+            # is a fault from disk, and numpy's gather takes its 16 faults one after
+            # another (1.9 ms a token on an M1, against 0.37 ms for the parallel reads),
+            # on the critical path between two decode steps.
+            self._rows = _RowReader(*source, int(table.shape[1])) if source else None
+
+        def _host_rows(self, ids, cache):
+            """The hashed rows computed on the host, and the cache's n-gram context
+            updated, when no row is padded: the same integer arithmetic as the
+            graph below (each product fits in int64 and the xor of two non-negative
+            values stays non-negative, so `%` agrees), without sending a dozen tiny
+            ops to the GPU and waiting for them between two decode steps. None when
+            the batch carries padding (`cache.lengths`)."""
+            if cache is not None and cache.lengths is not None:
+                return None
+            n, eos = self.ngram_size, self.eos_token_id
+            ids_h = np.asarray(ids)
+            if cache is not None and cache[3] is not None:
+                prev = np.asarray(cache[3]) ^ ids_h.dtype.type(eos)
+            else:
+                prev = np.full((ids_h.shape[0], n - 1), eos, dtype=ids_h.dtype)
+            history = np.concatenate([prev, ids_h], axis=1)
+            if cache is not None:
+                cache[3] = mx.array(np.ascontiguousarray(history[:, -(n - 1):])
+                                    ^ ids_h.dtype.type(eos))
+            hist = history.astype(np.int64)
+            new = hist.shape[1] - (n - 1)
+            tokens = [hist[:, n - 1:], hist[:, n - 2:n - 2 + new]]
+            for s in range(2, n):
+                older = hist[:, n - 1 - s:n - 1 - s + new]
+                tokens.append(np.where(tokens[-1] == eos, eos, older))
+            mults, sizes, offsets = self._host_consts
+            mixed = tokens[0] * mults[0]
+            rows = []
+            for s in range(1, n):
+                mixed = mixed ^ (tokens[s] * mults[s])
+                lo = (s - 1) * self.heads_per_ngram
+                hi = lo + self.heads_per_ngram
+                rows.append(mixed[..., None] % sizes[lo:hi] + offsets[lo:hi])
+            return np.concatenate(rows, axis=-1)
+
+        @property
+        def _host_consts(self):
+            return (np.asarray(self._mults), np.asarray(self._sizes),
+                    np.asarray(self._offsets))
 
         def __call__(self, ids, cache=None):
+            rows = self._host_rows(ids, cache)
+            if rows is None:
+                rows = self._graph_rows(ids, cache)
+            flat = rows.reshape(-1)
+            raw = mx.array(self._rows.gather(flat) if self._rows is not None
+                           else np.ascontiguousarray(self._table[flat]))
+            emb = mlx_gguf.dequantize(raw, self._qtype, self._row_dim, self._dtype)
+            return emb.reshape(*rows.shape[:-1], self.ngram_heads * self._row_dim)
+
+        def _graph_rows(self, ids, cache):
+            """mlx-lm's hash as an op graph, read back: the path for padded rows."""
             n, eos = self.ngram_size, self.eos_token_id
             if cache is not None and cache[3] is not None:
                 prev = cache[3] ^ eos
@@ -621,14 +691,126 @@ def _module_classes() -> tuple[type, type]:
                 lo = (s - 1) * self.heads_per_ngram
                 hi = lo + self.heads_per_ngram
                 rows.append(mixed[..., None] % self._sizes[lo:hi] + self._offsets[lo:hi])
-            rows = mx.concatenate(rows, axis=-1)                    # [B, S, heads]
-            flat = np.asarray(rows).reshape(-1)
-            raw = mx.array(np.ascontiguousarray(self._table[flat]))
-            emb = mlx_gguf.dequantize(raw, self._qtype, self._row_dim, self._dtype)
-            return emb.reshape(*rows.shape[:-1], self.ngram_heads * self._row_dim)
+            return np.asarray(mx.concatenate(rows, axis=-1))       # [B, S, heads]
 
     _CLASSES = (GGUFSwitchLinear, GGUFNGramTable)
     return _CLASSES
+
+
+class _RowReader:
+    """Rows of a fixed-width table in a file, read with parallel preads (the GIL is
+    released while each one waits on the disk)."""
+
+    _pool = None
+
+    def __init__(self, path: str, offset: int, row_bytes: int):
+        self.fd = os.open(path, os.O_RDONLY)
+        self.offset, self.row_bytes = offset, row_bytes
+
+    def gather(self, rows) -> "np.ndarray":
+        import numpy as np
+        if _RowReader._pool is None:
+            from concurrent.futures import ThreadPoolExecutor
+            _RowReader._pool = ThreadPoolExecutor(16, thread_name_prefix="chad-ngram")
+        rb, base, fd = self.row_bytes, self.offset, self.fd
+        parts = list(_RowReader._pool.map(lambda r: os.pread(fd, rb, base + int(r) * rb),
+                                          rows.tolist()))
+        if any(len(p) != rb for p in parts):
+            raise OSError("short read from the n-gram table")
+        return np.frombuffer(b"".join(parts), dtype=np.uint8).reshape(len(parts), rb)
+
+
+# ---------------------------------------------------------------- decode fast path
+
+class _DeltaNetState(list):
+    """A deltanet layer's two cache entries as a compiled body sees them: plain
+    arrays in, plain arrays out, no padding and nothing to advance."""
+    lengths = None
+
+    def advance(self, n: int) -> None:
+        pass
+
+
+def install_fastpath(model: "nn.Module") -> bool:
+    """Compile each layer's one-token decode step, in place.
+
+    Decode builds the whole forward in Python every token, after waiting for the
+    previous token (the n-gram table needs its value on the host), so graph-building
+    time is spent with the GPU idle; and the hyper-connections, gates and norms are
+    dozens of small kernels a layer. A compiled body is one call that replays a
+    traced graph with its elementwise chains fused. Per layer:
+
+    * deltanet layers: the attention-side hyper-connection, the deltanet and the
+      inject, with the conv and recurrent state passed in and returned;
+    * attention layers: the hyper-connection and the inject (the attention itself
+      keeps its own path: its cache grows by an offset each step);
+    * every layer: the MoE side (hyper-connection, router, experts, shared expert,
+      inject).
+
+    Only one-token steps take it; prefill and verify widths keep the stock graph.
+    The PLE layer adds its n-gram embedding on the stock path first (the read
+    happens on the host), then takes the compiled bodies like any deltanet layer.
+    Greedy tokens were checked identical to the stock graph. CHAD_NO_FASTPATH=1
+    skips it."""
+    from . import config
+    if config.flag("CHAD_NO_FASTPATH"):
+        return False
+    import mlx.core as mx
+    from mlx_lm.models.qwen4_exp.layers import _inject
+
+    for layer in model.model.layers:
+        base = type(layer)
+        if getattr(base, "_chad_fast", False):
+            continue
+        hc_mlp, mlp = layer.mlp_hyper_connection, layer.mlp
+
+        def mlp_body(h, hc_mlp=hc_mlp, mlp=mlp):
+            x, inject = hc_mlp(h)
+            return _inject(h, mlp(x), inject)
+        layer._mlp_fast = mx.compile(mlp_body)
+        if layer.layer_type == "linear_attention":
+            def gdn_body(h, conv, state, layer=layer):
+                c = _DeltaNetState([conv, state])
+                x, inject = layer.attn_hyper_connection(h)
+                x = layer.linear_attn(x, None, c)
+                return _inject(h, x, inject), c[0], c[1]
+            layer._gdn_fast = mx.compile(gdn_body)
+        else:
+            layer._pre_fast = mx.compile(lambda h, layer=layer: layer.attn_hyper_connection(h))
+            layer._inject_fast = mx.compile(_inject)
+        layer.__class__ = _fast_layer_class(base)
+    return True
+
+
+_FAST_CLASSES: dict = {}
+
+
+def _fast_layer_class(base: type) -> type:
+    cls = _FAST_CLASSES.get(base)
+    if cls is not None:
+        return cls
+
+    def __call__(self, h, *, mask, conv_mask, cache, ids):
+        if (h.shape[1] != 1 or conv_mask is not None or cache is None
+                or getattr(cache, "lengths", None) is not None
+                or (self.layer_type == "linear_attention"
+                    and (cache[0] is None or cache[1] is None))):
+            return base.__call__(self, h, mask=mask, conv_mask=conv_mask, cache=cache,
+                                 ids=ids)
+        if self.ple is not None:
+            # The n-gram read happens on the host; the stock PLE adds it.
+            h = h + self.ple(h, ids, cache, mask=None)
+        if self.layer_type == "linear_attention":
+            h, cache[0], cache[1] = self._gdn_fast(h, cache[0], cache[1])
+            cache.advance(1)
+        else:
+            x, inject = self._pre_fast(h)
+            h = self._inject_fast(h, self.self_attn(x, mask, cache), inject)
+        return self._mlp_fast(h)
+
+    cls = type(f"Fast{base.__name__}", (base,), {"__call__": __call__, "_chad_fast": True})
+    _FAST_CLASSES[base] = cls
+    return cls
 
 
 # ---------------------------------------------------------------- load
@@ -1001,7 +1183,7 @@ def _skeleton(gguf_path: str, table: Optional[str], dtype, mtp: bool = True):
                              f"{rebuilt}: check ngram_vocab_size_base")
         ple.ple_embedding = GGUFNGramTable(
             args.text, ple_layer_index=g.ple_layers.index(i), table=tdata, qtype=tq, g=g,
-            dtype=dtype)
+            dtype=dtype, source=(str(treader.data.filename), int(tt.data_offset)))
     return model, g, reader
 
 

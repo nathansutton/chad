@@ -560,6 +560,54 @@ _MV_SRC = r"""
         }
 """
 
+# _MV_SRC for a short row (fewer than 32 chunks, K < 1024): there, most of a
+# simdgroup's lanes would have no chunk to decode. LPR lanes share one output row
+# instead, 32 / LPR rows to a simdgroup, and each row's partial sums meet through a
+# shuffle tree inside its LPR lanes.
+_MVS_SRC = r"""
+    #pragma clang fp contract(fast)
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint slot = lane / LPR;
+    const uint sub = lane % LPR;
+    const uint row0 = ((threadgroup_position_in_grid.y * NSG + sg) * (32 / LPR) + slot) * NR;
+    const uint nch = KD / 32;
+    float acc[MM][NR];
+    for (uint m = 0; m < MM; ++m)
+        for (uint r = 0; r < NR; ++r) acc[m][r] = 0.f;
+    for (uint c = sub; c < nch; c += LPR) {
+        float4 wv[NR][8];
+        for (uint r = 0; r < NR; ++r) {
+            const uint row = min(row0 + r, (uint)(ND - 1));
+            DEQ(w + (size_t)row * ROWB, c, (thread float*)wv[r]);
+        }
+        for (uint m = 0; m < MM; ++m) {
+            const device vec<T, 4>* xp = (const device vec<T, 4>*)(x + (size_t)m * KD + 32 * c);
+            for (uint i = 0; i < 8; ++i) {
+                const float4 xv = float4(xp[i]);
+                for (uint r = 0; r < NR; ++r) acc[m][r] += dot(xv, wv[r][i]);
+            }
+        }
+    }
+    for (uint m = 0; m < MM; ++m)
+        for (uint r = 0; r < NR; ++r) {
+            float s = acc[m][r];
+            for (uint off = LPR / 2; off > 0; off >>= 1) s += simd_shuffle_down(s, off);
+            if (sub == 0 && row0 + r < (uint)ND) out[(size_t)m * ND + row0 + r] = static_cast<T>(s);
+        }
+"""
+
+
+def _lanes_per_row(k: int) -> int:
+    """Lanes one output row gets: 32 for a long row, else the chunks it has, rounded
+    up to a power of two (8 for K = 256, 16 for K = 512)."""
+    nch = k // 32
+    lpr = 1
+    while lpr < min(nch, 32):
+        lpr <<= 1
+    return max(lpr, 4)
+
+
 # Verify widths (3..MM_MAX_M rows of x; two rows are cheapest on the register kernel).
 # Holding a decoded chunk in registers and walking every row of x over it spills past
 # M of about 2, so these widths go through 8x8 simdgroup MMAs, four column tiles
@@ -663,6 +711,18 @@ def matmul(x: "mx.array", w: "mx.array", qtype: int, k: int) -> "mx.array":
             threadgroup=(32 * _MM_SG, 1, 1),
         )
         return out.reshape(*lead, n)
+    if m <= MV_MAX_M and _lanes_per_row(k) < 32:
+        lpr = _lanes_per_row(k)
+        rows_per_tg = _MV_ROWS * _MV_SG * (32 // lpr)
+        (out,) = _kernel("mvs", _MVS_SRC, ["x", "w"], qtype)(
+            inputs=[x2, w],
+            template=[("T", x.dtype), ("MM", m), ("NR", _MV_ROWS), ("NSG", _MV_SG),
+                      ("LPR", lpr), ("KD", k), ("ND", n), ("ROWB", row_bytes(qtype, k))],
+            output_shapes=[(m, n)], output_dtypes=[x.dtype],
+            grid=(32 * _MV_SG, (n + rows_per_tg - 1) // rows_per_tg, 1),
+            threadgroup=(32 * _MV_SG, 1, 1),
+        )
+        return out.reshape(*lead, n)
     if m <= MV_MAX_M:
         rows_per_tg = _MV_ROWS * _MV_SG
         (out,) = _kernel("mv", _MV_SRC, ["x", "w"], qtype)(
@@ -688,3 +748,76 @@ def _matmul_expand(x2: "mx.array", w: "mx.array", qtype: int, k: int) -> "mx.arr
     parts = [x2 @ dequantize(w[i:i + step], qtype, k, x2.dtype).T
              for i in range(0, w.shape[0], step)]
     return parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=-1)
+
+
+# ---------------------------------------------------------------- expert matvec
+
+# One MoE projection for a handful of (input row, expert) picks, read straight from the
+# expert stack: pick p multiplies x[p] by expert idx[p]'s rows, found at their place in
+# the uint8 [experts, ND, ROWB] tensor. Nothing is gathered into a copy first, each pick
+# reads only its own expert, and the routing stays on the device, so a verify's picks
+# need no read-back. The body is the plain matvec's at MM = 1 (_MV_SRC, or _MVS_SRC's
+# split lanes for a short row: same chunk walk, same reduction), so one pick's
+# numbers are `matmul`'s for that expert.
+GATHER_MAX_PICKS = 256
+
+_GMV_SRC = r"""
+    #pragma clang fp contract(fast)
+    const uint lane = thread_index_in_simdgroup % LPR;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint row0 = ((threadgroup_position_in_grid.y * NSG + sg) * (32 / LPR)
+                       + thread_index_in_simdgroup / LPR) * NR;
+    const uint p = threadgroup_position_in_grid.z;
+    const uint nch = KD / 32;
+    const device uint8_t* we = w + (size_t)idx[p] * ND * ROWB;
+    const device vec<T, 4>* xp = (const device vec<T, 4>*)(x + (size_t)p * KD);
+    float acc[NR];
+    for (uint r = 0; r < NR; ++r) acc[r] = 0.f;
+    for (uint c = lane; c < nch; c += LPR) {
+        float4 wv[NR][8];
+        for (uint r = 0; r < NR; ++r) {
+            const uint row = min(row0 + r, (uint)(ND - 1));
+            DEQ(we + (size_t)row * ROWB, c, (thread float*)wv[r]);
+        }
+        for (uint i = 0; i < 8; ++i) {
+            const float4 xv = float4(xp[8 * c + i]);
+            for (uint r = 0; r < NR; ++r) acc[r] += dot(xv, wv[r][i]);
+        }
+    }
+    for (uint r = 0; r < NR; ++r) {
+        float s;
+        if (LPR == 32) {
+            s = simd_sum(acc[r]);
+        } else {
+            s = acc[r];
+            for (uint off = LPR / 2; off > 0; off >>= 1) s += simd_shuffle_down(s, off);
+        }
+        if (lane == 0 && row0 + r < (uint)ND) out[(size_t)p * ND + row0 + r] = static_cast<T>(s);
+    }
+"""
+
+
+def gather_matvec(x: "mx.array", w: "mx.array", idx: "mx.array", qtype: int,
+                  k: int) -> "mx.array":
+    """``out[p] = x[p] @ W[idx[p]].T`` for an expert stack ``w`` (uint8
+    ``[E, N, row_bytes]``), ``x`` ``[P, k]`` and ``idx`` ``[P]`` expert ids; the
+    result is ``[P, N]`` in x's dtype. Without Metal, the experts are expanded."""
+    import mlx.core as mx
+    n_exp, n, rb = (int(s) for s in w.shape)
+    picks = int(idx.size)
+    idx = idx.reshape(-1).astype(mx.uint32)
+    if not _on_metal():
+        rows = [x[p:p + 1] @ dequantize(w[int(e)], qtype, k, x.dtype).T
+                for p, e in enumerate(np.asarray(idx).tolist())]
+        return mx.concatenate(rows, axis=0)
+    lpr = _lanes_per_row(k)
+    rows_per_tg = _MV_ROWS * _MV_SG * (32 // lpr)
+    (out,) = _kernel("gmv", _GMV_SRC, ["x", "w", "idx"], qtype)(
+        inputs=[x.reshape(picks, k), w, idx],
+        template=[("T", x.dtype), ("NR", _MV_ROWS), ("NSG", _MV_SG), ("LPR", lpr),
+                  ("KD", k), ("ND", n), ("ROWB", rb)],
+        output_shapes=[(picks, n)], output_dtypes=[x.dtype],
+        grid=(32 * _MV_SG, (n + rows_per_tg - 1) // rows_per_tg, picks),
+        threadgroup=(32 * _MV_SG, 1, 1),
+    )
+    return out

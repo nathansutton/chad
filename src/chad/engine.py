@@ -709,6 +709,9 @@ class Engine:
             # None of the kernels below were written for this graph: the fast path
             # and the drafter are the 27B's, and the quantized-KV kernel replaces a
             # bare KVCache where Qwen4 keeps a pair (attention + indexer) per layer.
+            # Qwen4 has its own compiled one-token step.
+            from . import gguf_qwen4
+            self.fastpath = gguf_qwen4.install_fastpath(self.model)
             self._resolve_kv_bits(False)
             self._install_memory_clamp()
             self._reset_cache()
