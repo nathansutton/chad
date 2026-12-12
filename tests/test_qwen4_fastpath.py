@@ -130,38 +130,36 @@ def test_the_draft_head_scores_its_rows_and_learns_a_missing_token():
     model = _gguf_head(_model())
     full = model.lm_head
     ranked = _ranked(40)
-    head = gguf_qwen4.DraftHead(full, ranked, rows=40, extra=2, refresh_every=3)
+    head = gguf_qwen4.DraftHead(full, ranked, rows=40, extra=2)
     assert len(head) == 40
     h = mx.random.normal((1, 1, full.in_dims), key=mx.random.key(1)).astype(mx.bfloat16)
     want = np.asarray(full(h).reshape(-1).astype(mx.float32))
-    got = np.asarray(head.logits(h).astype(mx.float32))
-    np.testing.assert_array_equal(got[ranked], want[ranked])
+
+    def scores():
+        return np.asarray(head.logits(h).astype(mx.float32))
+
+    np.testing.assert_array_equal(scores()[ranked], want[ranked])
     outside = np.setdiff1d(np.arange(VOCAB), ranked)
-    assert np.isneginf(got[outside]).all()
+    assert np.isneginf(scores()[outside]).all()
     assert int(head.argmax(h)) == int(ranked[np.argmax(want[ranked])])
 
-    # A committed token the slice lacks is in it from the next rebuild on: at once
-    # when forced (a turn's start), otherwise after `refresh_every` rounds.
+    # A token of the session the list lacks has its row from the next refresh on.
     missing = int(outside[0])
-    head.note(missing)
-    head.note(int(ranked[0]))               # already there: nothing to do
-    head.refresh()
-    assert len(head) == 40                  # not due yet
-    head.refresh()
+    head.note([missing, int(ranked[0]), VOCAB + 5])    # one new, one held, one invalid
+    assert len(head) == 40
     head.refresh()
     assert len(head) == 41
-    got = np.asarray(head.logits(h).astype(mx.float32))
-    assert got[missing] == want[missing]
-    head.note(int(outside[1]))
-    head.refresh(force=True)
-    assert len(head) == 42
+    assert scores()[missing] == want[missing]
+    kept = np.append(ranked, missing)
+    assert int(head.argmax(h)) == int(kept[np.argmax(want[kept])])
 
-    # The session's extra rows are bounded (two here): the oldest goes first.
-    head.note(int(outside[2]))
-    head.refresh(force=True)
+    # The session's rows are bounded (two here): the oldest goes first.
+    head.note([int(outside[1]), int(outside[2])])
+    head.refresh()
     assert len(head) == 42
-    got = np.asarray(head.logits(h).astype(mx.float32))
-    assert np.isneginf(got[missing]) and np.isfinite(got[outside[2]])
+    got = scores()
+    assert np.isneginf(got[missing]) and np.isfinite(got[outside[1:3]]).all()
+    np.testing.assert_array_equal(got[ranked], want[ranked])
 
 
 def test_no_draft_head_without_gguf_blocks_or_on_request():
@@ -216,7 +214,7 @@ def test_drafting_over_a_slice_of_the_vocabulary_keeps_the_output(temp, monkeypa
         assert gguf_qwen4.install_fastpath(model)
         eng = _generating_engine(model, eos=[7])
         eng._draft_head = gguf_qwen4.DraftHead(model.lm_head, _ranked(VOCAB // 2),
-                                               rows=VOCAB // 2, refresh_every=2)
+                                               rows=VOCAB // 2)
         if temp:
             eng.temp, eng.top_k, eng.top_p = temp, 20, 0.95
         _, stats = eng.generate(list(prompt), max_tokens=24)

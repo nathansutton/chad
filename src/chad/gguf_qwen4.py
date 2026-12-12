@@ -36,7 +36,7 @@ import hashlib
 import json
 import os
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Callable, Optional, cast
+from typing import TYPE_CHECKING, Callable, Iterable, Optional, cast
 
 from . import gguf_pack
 from .diag import log
@@ -1125,12 +1125,10 @@ def install_mtp(model: "nn.Module") -> None:
 # The rows of the output matrix a draft scores, most useful first: the tokens chad's
 # agent emits, then common source and prose tokens (tools/draft_vocab.py builds it).
 _DRAFT_VOCAB = "qwen4_draft_vocab.bin"
-DRAFT_HEAD_ROWS = 32768
-# Tokens the model emitted that the list lacks, kept for the session (the oldest
-# goes first past this many).
-_DRAFT_HEAD_EXTRA = 4096
-# Rounds between two rebuilds of the head for new tokens.
-_DRAFT_HEAD_REFRESH = 64
+DRAFT_HEAD_ROWS = 65536
+# Tokens of the session that the list lacks (the prompt's, and those the model
+# emitted): the oldest goes first past this many.
+_DRAFT_HEAD_EXTRA = 16384
 
 
 class DraftHead:
@@ -1138,71 +1136,88 @@ class DraftHead:
 
     A draft only needs a likely next token, and the verify decides what is kept, so
     a draft may pick from fewer rows than the model's 248k: reading every row of
-    the 350 MB matrix is most of a draft's time. This holds `rows` rows of it (the
-    ranked list in `_DRAFT_VOCAB`), gathered once into a matrix of their own, and
-    the map from a row back to its token id. A token outside the slice can never be
-    drafted, so the round that needed it stops there; the engine reports the tokens
-    it commits (`note`), and one the slice lacks is added at the next `refresh`.
+    the 350 MB matrix is most of a draft's time. This holds two slices, each
+    gathered into a matrix of its own, and the map from a row back to its token id:
+
+    * `rows` rows of the ranked list in `_DRAFT_VOCAB`, fixed for the session;
+    * the session's own tokens that the list lacks. A token outside both slices can
+      never be drafted, so the round that needed it stops there: the engine reports
+      the prompt's tokens and each token the verify chose (`note`), and the second
+      slice is rebuilt before the next draft (`refresh`; it is small).
 
     Only which drafts are right depends on any of this, never the output."""
 
     def __init__(self, full: "nn.Module", ranked: "np.ndarray", rows: int,
-                 extra: int = _DRAFT_HEAD_EXTRA, refresh_every: int = _DRAFT_HEAD_REFRESH):
-        import numpy as np
-        self.full = full
-        self._extra_cap, self._refresh_every = extra, refresh_every
-        self.vocab = int(full.weight.shape[0])
-        self._base = ranked[:rows].astype(np.uint32)
-        self._have = set(self._base.tolist())
-        self._extra: dict[int, None] = {}
-        self._stale = False
-        self._since = 0
-        self._build()
-
-    def _build(self) -> None:
+                 extra: int = _DRAFT_HEAD_EXTRA):
         import mlx.core as mx
         import numpy as np
-        ids = np.concatenate([self._base, np.fromiter(self._extra, np.uint32,
-                                                      len(self._extra))])
-        self.ids = mx.array(ids)
-        w = mx.contiguous(mx.take(self.full.weight, self.ids, axis=0))
-        mx.eval(w, self.ids)
+        self.full = full
+        self.vocab = int(full.weight.shape[0])
+        base = ranked[:rows].astype(np.uint32)
+        self._have = set(base.tolist())
+        self._extra: dict[int, None] = {}
+        self._extra_cap = extra
+        self._stale = False
+        self._base_ids = mx.array(base)
+        self._base = self._slice(self._base_ids)
+        self.ids, self._more = self._base_ids, None
+
+    def _slice(self, ids: "mx.array") -> "nn.Module":
+        import mlx.core as mx
+        w = mx.contiguous(mx.take(self.full.weight, ids, axis=0))
+        mx.eval(w, ids)
         GGUFLinear, _ = gguf_pack._module_classes()
-        self.linear = GGUFLinear(w, self.full.qtype, self.full.in_dims)
-        self._stale, self._since = False, 0
+        return GGUFLinear(w, self.full.qtype, self.full.in_dims)
 
     def __len__(self) -> int:
         return int(self.ids.shape[0])
 
-    def note(self, token: int) -> None:
-        """`token` was committed: keep its row from the next refresh on."""
-        if token in self._have or not 0 <= token < self.vocab:
-            return
-        self._have.add(token)
-        self._extra[token] = None
-        if len(self._extra) > self._extra_cap:
+    def note(self, tokens: "Iterable[int]") -> None:
+        """`tokens` are in the session's context: have their rows from the next
+        `refresh` on."""
+        for token in tokens:
+            if token in self._have or not 0 <= token < self.vocab:
+                continue
+            self._have.add(token)
+            self._extra[token] = None
+            self._stale = True
+        while len(self._extra) > self._extra_cap:
             oldest = next(iter(self._extra))
             del self._extra[oldest]
             self._have.discard(oldest)
-        self._stale = True
 
-    def refresh(self, force: bool = False) -> None:
-        """Rebuild for the noted tokens, at most every `refresh_every` calls (a
-        rebuild copies the whole slice) unless `force`."""
-        self._since += 1
-        if self._stale and (force or self._since >= self._refresh_every):
-            self._build()
+    def refresh(self) -> None:
+        """Rebuild the session's slice if `note` changed it."""
+        if not self._stale:
+            return
+        import mlx.core as mx
+        import numpy as np
+        self._stale = False
+        if not self._extra:
+            self.ids, self._more = self._base_ids, None
+            return
+        more = mx.array(np.fromiter(self._extra, np.uint32, len(self._extra)))
+        self._more = self._slice(more)
+        self.ids = mx.concatenate([self._base_ids, more])
+        mx.eval(self.ids)
+
+    def _scores(self, h: "mx.array") -> "mx.array":
+        import mlx.core as mx
+        base = self._base(h).reshape(-1)
+        if self._more is None:
+            return base
+        return mx.concatenate([base, self._more(h).reshape(-1)])
 
     def argmax(self, h: "mx.array") -> "mx.array":
-        """The token id (a scalar array) the slice scores highest for hidden `h`."""
+        """The token id (a scalar array) the slices score highest for hidden `h`."""
         import mlx.core as mx
-        return mx.take(self.ids, mx.argmax(self.linear(h).reshape(-1)))
+        return mx.take(self.ids, mx.argmax(self._scores(h)))
 
     def logits(self, h: "mx.array") -> "mx.array":
-        """Logits over the whole vocabulary, `[vocab]`: the slice's, and -inf for
-        every token outside it (a draft never proposes those)."""
+        """Logits over the whole vocabulary, `[vocab]`: the slices', and -inf for
+        every token outside them (a draft never proposes those)."""
         import mlx.core as mx
-        sub = self.linear(h).reshape(-1)
+        sub = self._scores(h)
         out = mx.full((self.vocab,), -mx.inf, dtype=sub.dtype)
         return mx.put_along_axis(out, self.ids.astype(mx.int32), sub, axis=0)
 

@@ -2802,7 +2802,7 @@ class Engine:
             t0 = time.time() - stats.prefill_s   # includes what _sync_to already read
 
             drafter = (drafter_cls or _DFlashDrafter)(self, embed, _logits)
-            drafter.start_turn()
+            drafter.start_turn(prompt_ids)
 
             def _prefill_head():
                 with drafter.tapped():
@@ -3197,7 +3197,7 @@ class _DFlashDrafter:
         finally:
             mlx_dflash.TAP = prev
 
-    def start_turn(self):
+    def start_turn(self, prompt_ids=()):
         self.cache = self.m.make_cache()
         self.pending = None
         self._tap.clear()
@@ -3254,7 +3254,7 @@ class _DFlashDrafter:
 # From an M1 (8 of the 40 layers, each part timed at widths 1..8 and scaled to 40):
 # a verify of d + 1 rows costs about 1.10 + 0.14 d one-token steps (the first extra
 # row also moves the output matrix to its wider kernel), and each draft about 0.04
-# (one layer and a 32k-row slice of the output matrix). The policy re-prices every
+# (one layer and a 64k-row slice of the output matrix). The policy re-prices every
 # depth from the rounds it runs.
 _MTP_ROUND_COSTS = (1.0, 1.28, 1.46, 1.64, 1.82, 2.0, 2.18, 2.36)
 
@@ -3285,9 +3285,10 @@ class _MTPDrafter:
     def tapped(self):
         yield
 
-    def start_turn(self):
+    def start_turn(self, prompt_ids=()):
         if self.head is not None:
-            self.head.refresh(force=True)
+            # What the turn is about is the likeliest thing to be written next.
+            self.head.note(prompt_ids)
 
     def depth(self) -> int:
         return self.policy.depth()
@@ -3310,7 +3311,7 @@ class _MTPDrafter:
         if head is not None:
             # The pending token is the one the last verify chose itself: the only
             # kind a slice of the vocabulary can have missed.
-            head.note(y_val)
+            head.note((y_val,))
             head.refresh()
         token = mx.array([[y_val]], dtype=mx.uint32)
         ids, q_rows = [], []
