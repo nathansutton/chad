@@ -862,9 +862,12 @@ def _skeleton(gguf_path: str, table: Optional[str], dtype):
     return model, g, reader
 
 
-def _load_repack(model_path: str, stamp: dict) -> "Optional[nn.Module]":
+def _load_repack(model_path: str, stamp: dict,
+                 skeleton: Optional[Callable] = None) -> "Optional[nn.Module]":
     """The model from the saved copy, or None when there is none, it is another
-    version's, or it does not fit (the caller converts again and overwrites it)."""
+    version's, or it does not fit (the caller converts again and overwrites it).
+    `skeleton(gguf_path, table, dtype)` builds the model the copy fills; None means
+    `_skeleton`, from the stamped files."""
     import mlx.core as mx
 
     path = os.path.join(model_path, _REPACK)
@@ -889,7 +892,7 @@ def _load_repack(model_path: str, stamp: dict) -> "Optional[nn.Module]":
         return None
     GGUFSwitchLinear, _ = _module_classes()
     GGUFLinear, GGUFEmbedding = gguf_pack._module_classes()
-    model, _, _ = _skeleton(stamp["file"], stamp["table"]["file"], dtype)
+    model, _, _ = (skeleton or _skeleton)(stamp["file"], stamp["table"]["file"], dtype)
     try:
         for name, s in slots.items():
             w = arrays[name + ".weight"]
@@ -912,10 +915,11 @@ def _load_repack(model_path: str, stamp: dict) -> "Optional[nn.Module]":
 
 
 def _save_repack(model_path: str, model: "nn.Module",
-                 slots: "dict[str, gguf_pack.Slot]", dtype: str) -> None:
+                 slots: "dict[str, gguf_pack.Slot]", dtype: str,
+                 version: int = _REPACK_VERSION) -> None:
     """Write the converted model beside its config, by rename so a reader never sees
     half a file. Best effort: without the space for it every start converts, and
-    says so."""
+    says so. `version` is what the copy says wrote it."""
     import shutil
     from dataclasses import asdict
 
@@ -931,7 +935,7 @@ def _save_repack(model_path: str, model: "nn.Module",
                     "every start will convert the file again", free / 1e9, model_path,
                     need / 1e9)
         return
-    head = {"version": _REPACK_VERSION, "dtype": dtype,
+    head = {"version": version, "dtype": dtype,
             "slots": {name: asdict(v) for name, v in slots.items()}}
     final = os.path.join(model_path, _REPACK)
     tmp = os.path.join(model_path, f"qwen4.{os.getpid()}.tmp.safetensors")

@@ -364,41 +364,41 @@ def _stamped_dir(tmp_path, name: str = "pack"):
     return d, stamp
 
 
-def _unconverted(monkeypatch):
-    """`_skeleton` as a model with other weights: what a load from the copy starts
-    from, so only the copy can make it compute what the saved model does."""
-    def skeleton(gguf_path, table, dtype):
-        mx.random.seed(99)
-        model = qwen4_exp.Model(qwen4_exp.ModelArgs(model_type="qwen4_moe",
-                                                    text_config=_text_config()))
-        gguf_qwen4.install_attention(model)
-        return model, None, None
-    monkeypatch.setattr(gguf_qwen4, "_skeleton", skeleton)
+def _unconverted(gguf_path, table, dtype):
+    """A skeleton with other weights: what a load from the copy starts from, so only
+    the copy can make it compute what the saved model does."""
+    mx.random.seed(99)
+    model = qwen4_exp.Model(qwen4_exp.ModelArgs(model_type="qwen4_moe",
+                                                text_config=_text_config()))
+    gguf_qwen4.install_attention(model)
+    return model, None, None
 
 
-def test_the_converted_copy_loads_back_as_the_same_model(tiny, tmp_path, monkeypatch):
+def test_the_converted_copy_loads_back_as_the_same_model(tiny, tmp_path):
     d, stamp = _stamped_dir(tmp_path)
     gguf_qwen4._save_repack(str(d), tiny, {}, "float32")
     assert (d / gguf_qwen4._REPACK).is_file()
     assert [p.name for p in d.iterdir() if "tmp" in p.name] == []
-    _unconverted(monkeypatch)
-    back = gguf_qwen4._load_repack(str(d), stamp)
+    back = gguf_qwen4._load_repack(str(d), stamp, _unconverted)
     assert back is not None
     ids = mx.array([_ids(BUDGET + 8, seed=20)], dtype=mx.uint32)
     assert np.array_equal(np.asarray(back(ids)), np.asarray(tiny(ids)))
 
 
-def test_a_copy_from_another_version_or_a_damaged_one_converts_again(tiny, tmp_path,
-                                                                     monkeypatch):
+def test_a_copy_from_another_version_or_a_damaged_one_converts_again(tiny, tmp_path):
     d, stamp = _stamped_dir(tmp_path)
-    _unconverted(monkeypatch)
-    assert gguf_qwen4._load_repack(str(d), stamp) is None          # none written yet
-    monkeypatch.setattr(gguf_qwen4, "_REPACK_VERSION", 0)
+
+    def load():
+        return gguf_qwen4._load_repack(str(d), stamp, _unconverted)
+
+    assert load() is None                                          # none written yet
+    gguf_qwen4._save_repack(str(d), tiny, {}, "float32",
+                            version=gguf_qwen4._REPACK_VERSION + 1)
+    assert load() is None                                          # another version's
     gguf_qwen4._save_repack(str(d), tiny, {}, "float32")
-    monkeypatch.setattr(gguf_qwen4, "_REPACK_VERSION", 1)
-    assert gguf_qwen4._load_repack(str(d), stamp) is None          # another version's
+    assert load() is not None
     (d / gguf_qwen4._REPACK).write_bytes(b"not safetensors")
-    assert gguf_qwen4._load_repack(str(d), stamp) is None          # unreadable
+    assert load() is None                                          # unreadable
 
 
 def test_writing_a_copy_removes_the_ones_no_load_can_reach(tiny, tmp_path):
