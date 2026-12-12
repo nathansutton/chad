@@ -761,7 +761,7 @@ def install_fastpath(model: "nn.Module") -> bool:
 
     for layer in model.model.layers:
         base = type(layer)
-        if getattr(base, "_chad_fast", False):
+        if base in _FAST_CLASSES.values():
             continue
         hc_mlp, mlp = layer.mlp_hyper_connection, layer.mlp
         _fuse_gate_up(mlp.shared_expert)
@@ -836,10 +836,12 @@ def _fast_layer_class(base: type) -> type:
         return cls
 
     def __call__(self, h, *, mask, conv_mask, cache, ids):
+        # A deltanet cache carries `lengths` once a batch is left-padded; an
+        # attention layer's pair has no such field.
         if (h.shape[1] > FAST_MAX_TOKENS or conv_mask is not None or cache is None
-                or getattr(cache, "lengths", None) is not None
                 or (self.layer_type == "linear_attention"
-                    and (cache[0] is None or cache[1] is None))):
+                    and (cache.lengths is not None
+                         or cache[0] is None or cache[1] is None))):
             return base.__call__(self, h, mask=mask, conv_mask=conv_mask, cache=cache,
                                  ids=ids)
         if self.ple is not None:
@@ -847,13 +849,13 @@ def _fast_layer_class(base: type) -> type:
             h = h + self.ple(h, ids, cache, mask=None)
         if self.layer_type == "linear_attention":
             h, cache[0], cache[1] = self._gdn_fast(h, cache[0], cache[1])
-            cache.advance(1)
+            cache.advance(h.shape[1])
         else:
             x, inject = self._pre_fast(h)
             h = self._inject_fast(h, self.self_attn(x, mask, cache), inject)
         return self._mlp_fast(h)
 
-    cls = type(f"Fast{base.__name__}", (base,), {"__call__": __call__, "_chad_fast": True})
+    cls = type(f"Fast{base.__name__}", (base,), {"__call__": __call__})
     _FAST_CLASSES[base] = cls
     return cls
 
