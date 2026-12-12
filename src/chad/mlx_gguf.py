@@ -231,7 +231,8 @@ static inline void deq32_iq4_nl(device const uint8_t* row, uint c, thread float*
 
 // Eight grid bytes starting at word 2*idx of an 8-wide codebook, each scaled by db and
 // negated where the sign byte has its bit set.
-static inline void gg_grid8(constant uint* grid, uint idx, uint signs, float db, thread float* v) {
+template <typename G>
+static inline void gg_grid8(G grid, uint idx, uint signs, float db, thread float* v) {
     const uchar4 g0 = as_type<uchar4>(grid[2 * idx]);
     const uchar4 g1 = as_type<uchar4>(grid[2 * idx + 1]);
     for (int k = 0; k < 4; ++k) {
@@ -243,19 +244,26 @@ static inline void gg_grid8(constant uint* grid, uint idx, uint signs, float db,
 }
 
 // IQ2_XXS: d | 8 x (u32 grid indices, u32 4x7-bit sign indices + 4-bit scale).
-static inline void deq32_iq2_xxs(device const uint8_t* row, uint c, thread float* v) {
+template <typename G, typename K>
+static inline void deq32_iq2_xxs_g(device const uint8_t* row, uint c, thread float* v,
+                                   G grid, K ksigns) {
     device const uint8_t* b = row + 66u * (c >> 3);
     const uint j = c & 7u;
     device const uint8_t* p = b + 2 + 8 * j;
     const uint aux1 = gg_u32(p + 4);
     const float db = gg_f16(b) * (0.5f + float(aux1 >> 28)) * 0.25f;
     for (int l = 0; l < 4; ++l)
-        gg_grid8(iq2xxs_grid, p[l], ksigns_iq2xs[(aux1 >> (7 * l)) & 127u], db, v + 8 * l);
+        gg_grid8(grid, p[l], ksigns[(aux1 >> (7 * l)) & 127u], db, v + 8 * l);
+}
+static inline void deq32_iq2_xxs(device const uint8_t* row, uint c, thread float* v) {
+    deq32_iq2_xxs_g(row, c, v, iq2xxs_grid, ksigns_iq2xs);
 }
 
 // IQ2_XS: d | qs[32] (u16: 9-bit grid index, 7-bit sign index) | scales[8] (nibbles,
 // one per 16 values).
-static inline void deq32_iq2_xs(device const uint8_t* row, uint c, thread float* v) {
+template <typename G, typename K>
+static inline void deq32_iq2_xs_g(device const uint8_t* row, uint c, thread float* v,
+                                   G grid, K ksigns) {
     device const uint8_t* b = row + 74u * (c >> 3);
     const uint j = c & 7u;
     const float d = gg_f16(b);
@@ -263,13 +271,18 @@ static inline void deq32_iq2_xs(device const uint8_t* row, uint c, thread float*
     for (int l = 0; l < 4; ++l) {
         const uint q = gg_u16(b + 2 + 8 * j + 2 * l);
         const float db = d * (0.5f + float((sc >> (4 * (l >> 1))) & 15u)) * 0.25f;
-        gg_grid8(iq2xs_grid, q & 511u, ksigns_iq2xs[q >> 9], db, v + 8 * l);
+        gg_grid8(grid, q & 511u, ksigns[q >> 9], db, v + 8 * l);
     }
+}
+static inline void deq32_iq2_xs(device const uint8_t* row, uint c, thread float* v) {
+    deq32_iq2_xs_g(row, c, v, iq2xs_grid, ksigns_iq2xs);
 }
 
 // IQ2_S: d | qs[32] (grid index low bytes) | signs[32] | qh[8] (2 high index bits each)
 // | scales[8].
-static inline void deq32_iq2_s(device const uint8_t* row, uint c, thread float* v) {
+template <typename G, typename K>
+static inline void deq32_iq2_s_g(device const uint8_t* row, uint c, thread float* v,
+                                   G grid, K ksigns) {
     device const uint8_t* b = row + 82u * (c >> 3);
     const uint j = c & 7u;
     const float d = gg_f16(b);
@@ -278,12 +291,16 @@ static inline void deq32_iq2_s(device const uint8_t* row, uint c, thread float* 
     for (int l = 0; l < 4; ++l) {
         const uint idx = b[2 + 4 * j + l] | (((qh >> (2 * l)) & 3u) << 8);
         const float db = d * (0.5f + float((sc >> (4 * (l >> 1))) & 15u)) * 0.25f;
-        gg_grid8(iq2s_grid, idx, b[34 + 4 * j + l], db, v + 8 * l);
+        gg_grid8(grid, idx, b[34 + 4 * j + l], db, v + 8 * l);
     }
+}
+static inline void deq32_iq2_s(device const uint8_t* row, uint c, thread float* v) {
+    deq32_iq2_s_g(row, c, v, iq2s_grid, ksigns_iq2xs);
 }
 
 // Four grid bytes of a 4-wide codebook, scaled by db, signed by the low 4 bits of signs.
-static inline void gg_grid4(constant uint* grid, uint idx, uint signs, float db, thread float* v) {
+template <typename G>
+static inline void gg_grid4(G grid, uint idx, uint signs, float db, thread float* v) {
     const uchar4 g = as_type<uchar4>(grid[idx]);
     for (int k = 0; k < 4; ++k) {
         const float a = db * float(g[k]);
@@ -293,21 +310,28 @@ static inline void gg_grid4(constant uint* grid, uint idx, uint signs, float db,
 
 // IQ3_XXS: d | qs[64] (8-bit grid indices, 4 values each) | 8 x u32 (4x7-bit sign
 // indices + 4-bit scale).
-static inline void deq32_iq3_xxs(device const uint8_t* row, uint c, thread float* v) {
+template <typename G, typename K>
+static inline void deq32_iq3_xxs_g(device const uint8_t* row, uint c, thread float* v,
+                                   G grid, K ksigns) {
     device const uint8_t* b = row + 98u * (c >> 3);
     const uint j = c & 7u;
     device const uint8_t* q = b + 2 + 8 * j;
     const uint aux = gg_u32(b + 66 + 4 * j);
     const float db = gg_f16(b) * (0.5f + float(aux >> 28)) * 0.5f;
     for (int l = 0; l < 4; ++l) {
-        const uint s = ksigns_iq2xs[(aux >> (7 * l)) & 127u];
-        gg_grid4(iq3xxs_grid, q[2 * l], s, db, v + 8 * l);
-        gg_grid4(iq3xxs_grid, q[2 * l + 1], s >> 4, db, v + 8 * l + 4);
+        const uint s = ksigns[(aux >> (7 * l)) & 127u];
+        gg_grid4(grid, q[2 * l], s, db, v + 8 * l);
+        gg_grid4(grid, q[2 * l + 1], s >> 4, db, v + 8 * l + 4);
     }
+}
+static inline void deq32_iq3_xxs(device const uint8_t* row, uint c, thread float* v) {
+    deq32_iq3_xxs_g(row, c, v, iq3xxs_grid, ksigns_iq2xs);
 }
 
 // IQ3_S: d | qs[64] | qh[8] (9th index bit) | signs[32] | scales[4] (nibbles).
-static inline void deq32_iq3_s(device const uint8_t* row, uint c, thread float* v) {
+template <typename G, typename K>
+static inline void deq32_iq3_s_g(device const uint8_t* row, uint c, thread float* v,
+                                   G grid, K ksigns) {
     device const uint8_t* b = row + 110u * (c >> 3);
     const uint j = c & 7u;
     device const uint8_t* q = b + 2 + 8 * j;
@@ -316,10 +340,13 @@ static inline void deq32_iq3_s(device const uint8_t* row, uint c, thread float* 
     const float db = gg_f16(b) * float(1u + 2u * sc);
     for (int l = 0; l < 4; ++l) {
         const uint s = b[74 + 4 * j + l];
-        gg_grid4(iq3s_grid, q[2 * l] | (((qh >> (2 * l)) & 1u) << 8), s, db, v + 8 * l);
-        gg_grid4(iq3s_grid, q[2 * l + 1] | (((qh >> (2 * l + 1)) & 1u) << 8), s >> 4, db,
+        gg_grid4(grid, q[2 * l] | (((qh >> (2 * l)) & 1u) << 8), s, db, v + 8 * l);
+        gg_grid4(grid, q[2 * l + 1] | (((qh >> (2 * l + 1)) & 1u) << 8), s >> 4, db,
                  v + 8 * l + 4);
     }
+}
+static inline void deq32_iq3_s(device const uint8_t* row, uint c, thread float* v) {
+    deq32_iq3_s_g(row, c, v, iq3s_grid, ksigns_iq2xs);
 }
 
 // Eight ternary grid values of iq1s_grid, each dl * (g + delta).
@@ -560,6 +587,54 @@ _MV_SRC = r"""
         }
 """
 
+# _MV_SRC for a short row (fewer than 32 chunks, K < 1024): there, most of a
+# simdgroup's lanes would have no chunk to decode. LPR lanes share one output row
+# instead, 32 / LPR rows to a simdgroup, and each row's partial sums meet through a
+# shuffle tree inside its LPR lanes.
+_MVS_SRC = r"""
+    #pragma clang fp contract(fast)
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint slot = lane / LPR;
+    const uint sub = lane % LPR;
+    const uint row0 = ((threadgroup_position_in_grid.y * NSG + sg) * (32 / LPR) + slot) * NR;
+    const uint nch = KD / 32;
+    float acc[MM][NR];
+    for (uint m = 0; m < MM; ++m)
+        for (uint r = 0; r < NR; ++r) acc[m][r] = 0.f;
+    for (uint c = sub; c < nch; c += LPR) {
+        float4 wv[NR][8];
+        for (uint r = 0; r < NR; ++r) {
+            const uint row = min(row0 + r, (uint)(ND - 1));
+            DEQ(w + (size_t)row * ROWB, c, (thread float*)wv[r]);
+        }
+        for (uint m = 0; m < MM; ++m) {
+            const device vec<T, 4>* xp = (const device vec<T, 4>*)(x + (size_t)m * KD + 32 * c);
+            for (uint i = 0; i < 8; ++i) {
+                const float4 xv = float4(xp[i]);
+                for (uint r = 0; r < NR; ++r) acc[m][r] += dot(xv, wv[r][i]);
+            }
+        }
+    }
+    for (uint m = 0; m < MM; ++m)
+        for (uint r = 0; r < NR; ++r) {
+            float s = acc[m][r];
+            for (uint off = LPR / 2; off > 0; off >>= 1) s += simd_shuffle_down(s, off);
+            if (sub == 0 && row0 + r < (uint)ND) out[(size_t)m * ND + row0 + r] = static_cast<T>(s);
+        }
+"""
+
+
+def _lanes_per_row(k: int) -> int:
+    """Lanes one output row gets: 32 for a long row, else the chunks it has, rounded
+    up to a power of two (8 for K = 256, 16 for K = 512)."""
+    nch = k // 32
+    lpr = 1
+    while lpr < min(nch, 32):
+        lpr <<= 1
+    return max(lpr, 4)
+
+
 # Verify widths (3..MM_MAX_M rows of x; two rows are cheapest on the register kernel).
 # Holding a decoded chunk in registers and walking every row of x over it spills past
 # M of about 2, so these widths go through 8x8 simdgroup MMAs, four column tiles
@@ -663,6 +738,18 @@ def matmul(x: "mx.array", w: "mx.array", qtype: int, k: int) -> "mx.array":
             threadgroup=(32 * _MM_SG, 1, 1),
         )
         return out.reshape(*lead, n)
+    if m <= MV_MAX_M and _lanes_per_row(k) < 32:
+        lpr = _lanes_per_row(k)
+        rows_per_tg = _MV_ROWS * _MV_SG * (32 // lpr)
+        (out,) = _kernel("mvs", _MVS_SRC, ["x", "w"], qtype)(
+            inputs=[x2, w],
+            template=[("T", x.dtype), ("MM", m), ("NR", _MV_ROWS), ("NSG", _MV_SG),
+                      ("LPR", lpr), ("KD", k), ("ND", n), ("ROWB", row_bytes(qtype, k))],
+            output_shapes=[(m, n)], output_dtypes=[x.dtype],
+            grid=(32 * _MV_SG, (n + rows_per_tg - 1) // rows_per_tg, 1),
+            threadgroup=(32 * _MV_SG, 1, 1),
+        )
+        return out.reshape(*lead, n)
     if m <= MV_MAX_M:
         rows_per_tg = _MV_ROWS * _MV_SG
         (out,) = _kernel("mv", _MV_SRC, ["x", "w"], qtype)(
@@ -688,3 +775,109 @@ def _matmul_expand(x2: "mx.array", w: "mx.array", qtype: int, k: int) -> "mx.arr
     parts = [x2 @ dequantize(w[i:i + step], qtype, k, x2.dtype).T
              for i in range(0, w.shape[0], step)]
     return parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=-1)
+
+
+# ---------------------------------------------------------------- expert matvec
+
+# One MoE projection for a handful of (input row, expert) picks, read straight from the
+# expert stack: pick p multiplies x[p] by expert idx[p]'s rows, found at their place in
+# the uint8 [experts, ND, ROWB] tensor. Nothing is gathered into a copy first, each pick
+# reads only its own expert, and the routing stays on the device, so a verify's picks
+# need no read-back. The body is the plain matvec's at MM = 1 (_MV_SRC, or _MVS_SRC's
+# split lanes for a short row: same chunk walk, same reduction), so one pick's
+# numbers are `matmul`'s for that expert.
+GATHER_MAX_PICKS = 256
+
+_GMV_SRC = r"""
+    #pragma clang fp contract(fast)
+    const uint lane = thread_index_in_simdgroup % LPR;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint row0 = ((threadgroup_position_in_grid.y * NSG + sg) * (32 / LPR)
+                       + thread_index_in_simdgroup / LPR) * NR;
+    const uint p = threadgroup_position_in_grid.z;
+    const uint nch = KD / 32;
+    const device uint8_t* we = w + (size_t)idx[p] * ND * ROWB;
+    const device vec<T, 4>* xp = (const device vec<T, 4>*)(x + (size_t)p * KD);
+    float acc[NR];
+    for (uint r = 0; r < NR; ++r) acc[r] = 0.f;
+    for (uint c = lane; c < nch; c += LPR) {
+        float4 wv[NR][8];
+        for (uint r = 0; r < NR; ++r) {
+            const uint row = min(row0 + r, (uint)(ND - 1));
+            DEQ(we + (size_t)row * ROWB, c, (thread float*)wv[r] GRIDS);
+        }
+        for (uint i = 0; i < 8; ++i) {
+            const float4 xv = float4(xp[8 * c + i]);
+            for (uint r = 0; r < NR; ++r) acc[r] += dot(xv, wv[r][i]);
+        }
+    }
+    for (uint r = 0; r < NR; ++r) {
+        float s;
+        if (LPR == 32) {
+            s = simd_sum(acc[r]);
+        } else {
+            s = acc[r];
+            for (uint off = LPR / 2; off > 0; off >>= 1) s += simd_shuffle_down(s, off);
+        }
+        if (lane == 0 && row0 + r < (uint)ND) out[(size_t)p * ND + row0 + r] = static_cast<T>(s);
+    }
+"""
+
+
+# The IQ formats' codebooks, by ggml type id. The expert kernel reads them from device
+# memory: each lane looks up its own entry, and divergent reads of a `constant` table
+# are serialized (an M1 runs the IQ2_S expert matvec in ~120 us this way, ~155 us
+# from `constant`; the decoded values are the same).
+_GRIDS = frozenset({16, 17, 18, 21, 22})
+_grid_arrays: dict = {}
+
+
+def _device_grid(qtype: int) -> "tuple[mx.array, mx.array]":
+    """The codebook words and the sign table of IQ format `qtype` as arrays."""
+    got = _grid_arrays.get(qtype)
+    if got is None:
+        import mlx.core as mx
+        from gguf import quants
+        cls = {16: quants.IQ2_XXS, 17: quants.IQ2_XS, 18: quants.IQ3_XXS,
+               21: quants.IQ3_S, 22: quants.IQ2_S}[qtype]
+        cls.init_grid()
+        raw = np.asarray(cls.grid).reshape(-1).astype(np.int8).view(np.uint8)
+        words = np.frombuffer(raw.tobytes(), dtype="<u4").copy()
+        signs = np.frombuffer(bytes(quants.IQ2_XXS.ksigns), dtype=np.uint8).copy()
+        got = (mx.array(words), mx.array(signs))
+        _grid_arrays[qtype] = got
+    return got
+
+
+def gather_matvec(x: "mx.array", w: "mx.array", idx: "mx.array", qtype: int,
+                  k: int) -> "mx.array":
+    """``out[p] = x[p] @ W[idx[p]].T`` for an expert stack ``w`` (uint8
+    ``[E, N, row_bytes]``), ``x`` ``[P, k]`` and ``idx`` ``[P]`` expert ids; the
+    result is ``[P, N]`` in x's dtype. Without Metal, the experts are expanded."""
+    import mlx.core as mx
+    n_exp, n, rb = (int(s) for s in w.shape)
+    picks = int(idx.size)
+    idx = idx.reshape(-1).astype(mx.uint32)
+    if not _on_metal():
+        rows = [x[p:p + 1] @ dequantize(w[int(e)], qtype, k, x.dtype).T
+                for p, e in enumerate(np.asarray(idx).tolist())]
+        return mx.concatenate(rows, axis=0)
+    lpr = _lanes_per_row(k)
+    rows_per_tg = _MV_ROWS * _MV_SG * (32 // lpr)
+    inputs = [x.reshape(picks, k), w, idx]
+    if qtype in _GRIDS:
+        kern = _kernel("gmvg", _GMV_SRC.replace("DEQ(", "DEQ_g(")
+                       .replace("GRIDS", ", grid, ksg"),
+                       ["x", "w", "idx", "grid", "ksg"], qtype)
+        inputs += list(_device_grid(qtype))
+    else:
+        kern = _kernel("gmv", _GMV_SRC.replace("GRIDS", ""), ["x", "w", "idx"], qtype)
+    (out,) = kern(
+        inputs=inputs,
+        template=[("T", x.dtype), ("NR", _MV_ROWS), ("NSG", _MV_SG), ("LPR", lpr),
+                  ("KD", k), ("ND", n), ("ROWB", rb)],
+        output_shapes=[(picks, n)], output_dtypes=[x.dtype],
+        grid=(32 * _MV_SG, (n + rows_per_tg - 1) // rows_per_tg, picks),
+        threadgroup=(32 * _MV_SG, 1, 1),
+    )
+    return out

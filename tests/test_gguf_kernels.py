@@ -101,3 +101,54 @@ def test_verify_kernel_saturates_instead_of_overflowing_fp16():
     x = mx.where(mx.arange(k) == 5, mx.array(1.0e5, dtype=mx.bfloat16), x)
     got = mlx_gguf.matmul(x, mx.array(raw), 12, k)
     assert bool(mx.all(mx.isfinite(got)).item())
+
+
+def _short_rows(name: str, values: int, n: int) -> tuple[np.ndarray, int, int]:
+    """`n` rows of the format's fixture blocks cut to `values` values each."""
+    qtype = GGMLQuantizationType[name].value
+    fmt = mlx_gguf.FORMATS[qtype]
+    keep = values // fmt.block_values * fmt.block_bytes
+    raw = np.ascontiguousarray(np.resize(_blocks()[name], (n, _blocks()[name].shape[1]))[:, :keep])
+    return raw, qtype, values
+
+
+@pytest.mark.parametrize("name", sorted(f.name for f in mlx_gguf.FORMATS.values()))
+@pytest.mark.parametrize("values", [256, 512])
+@pytest.mark.parametrize("m", [1, 2])
+def test_short_rows_split_lanes_and_match(name, values, m):
+    """Rows of fewer than 32 chunks share a simdgroup between rows (8 or 16 lanes a
+    row); the sums must still be x @ W.T, for a row count no slot fills evenly."""
+    mx = pytest.importorskip("mlx.core")
+    assert mlx_gguf._lanes_per_row(values) == values // 32
+    raw, qtype, k = _short_rows(name, values, 37)
+    x = mx.random.normal((m, k), key=mx.random.key(values + m)).astype(mx.bfloat16)
+    ref = x.astype(mx.float32) @ mx.array(quants.dequantize(raw, GGMLQuantizationType(qtype))).T
+    got = mlx_gguf.matmul(x, mx.array(raw), qtype, k).astype(mx.float32)
+    err = float(mx.abs(got - ref).max()) / float(mx.abs(ref).max())
+    assert got.shape == (m, 37) and err < 1e-2, (name, values, m, err)
+
+
+@pytest.mark.parametrize("name", sorted(f.name for f in mlx_gguf.FORMATS.values()))
+@pytest.mark.parametrize("values", [256, 1024])
+@pytest.mark.parametrize("picks", [1, 8, 33])
+def test_gather_matvec_reads_each_picks_expert(name, values, picks):
+    """Pick p is x[p] times expert idx[p]'s rows, read in place from the stack;
+    repeated and out-of-order experts included. One pick at a long row is the plain
+    matvec, bit for bit."""
+    mx = pytest.importorskip("mlx.core")
+    n_exp, n = 5, 19
+    raw, qtype, k = _short_rows(name, values, n_exp * n)
+    stack = mx.array(raw.reshape(n_exp, n, -1))
+    rng = np.random.default_rng(picks)
+    idx = rng.integers(0, n_exp, picks).astype(np.uint32)
+    x = mx.random.normal((picks, k), key=mx.random.key(picks)).astype(mx.bfloat16)
+    dense = quants.dequantize(raw, GGMLQuantizationType(qtype)).reshape(n_exp, n, k)
+    ref = mx.concatenate([x[p:p + 1].astype(mx.float32) @ mx.array(dense[e]).T
+                          for p, e in enumerate(idx.tolist())])
+    got = mlx_gguf.gather_matvec(x, stack, mx.array(idx), qtype, k).astype(mx.float32)
+    err = float(mx.abs(got - ref).max()) / float(mx.abs(ref).max())
+    assert got.shape == (picks, n) and err < 1e-2, (name, values, picks, err)
+    if picks == 1 and mlx_gguf._on_metal():
+        plain = mlx_gguf.matmul(x, stack[int(idx[0])], qtype, k)
+        assert bool(mx.array_equal(mlx_gguf.gather_matvec(x, stack, mx.array(idx), qtype, k),
+                                   plain))
