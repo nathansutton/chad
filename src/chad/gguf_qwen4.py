@@ -759,7 +759,10 @@ def install_fastpath(model: "nn.Module") -> bool:
     import mlx.core as mx
     from mlx_lm.models.qwen4_exp.layers import _inject
 
-    for layer in model.model.layers:
+    mtp = model.model.mtp if has_mtp(model) else None
+    # The MTP block is one more attention layer: the same bodies serve its drafts
+    # and the rows a main forward writes into its cache.
+    for layer in [*model.model.layers, *([mtp.block] if mtp is not None else [])]:
         base = type(layer)
         if base in _FAST_CLASSES.values():
             continue
@@ -783,7 +786,42 @@ def install_fastpath(model: "nn.Module") -> bool:
             layer._pre_fast = mx.compile(pre_body)
             layer._inject_fast = mx.compile(_inject)
         layer.__class__ = _fast_layer_class(base)
+    if mtp is not None:
+        _compile_draft(mtp, model.model.embed_tokens)
     return True
+
+
+def _compile_draft(mtp: "nn.Module", embed: "nn.Module") -> None:
+    """Give the MTP block `draft_step`: one drafted token as two compiled calls
+    around the attention.
+
+    A draft is the block, its head and the output matrix, once per drafted token,
+    and the stock graph builds each from a few hundred small ops in Python while
+    the GPU waits. Here the token's embedding, the two norms, `eh_proj` and the
+    attention-side hyper-connection are one traced call; the inject, the MoE side
+    and the head are another. The attention between them keeps its own path, as in
+    the decoder layers (its cache grows by an offset each step)."""
+    import mlx.core as mx
+    from mlx_lm.models.qwen4_exp.layers import _inject
+    block = mtp.block
+
+    def front(token, residual):
+        e = mtp.enorm(embed(token))
+        B, S, _ = e.shape
+        e = mx.broadcast_to(e[:, :, None], (B, S, mtp.hc, mtp.d))
+        h = mtp.hnorm(residual).reshape(B, S, mtp.hc, mtp.d)
+        h = mtp.eh_proj(mx.concatenate([e, h], axis=-1)).reshape(B, S, -1)
+        x, inject = block.attn_hyper_connection(h)
+        return h, x, inject
+
+    def back(h, attended, inject):
+        h = _inject(h, attended, inject)
+        x, inject = block.mlp_hyper_connection(h)
+        residual = _inject(h, block.mlp(x), inject)
+        return residual, mtp.head(residual)
+
+    mtp._draft_front = mx.compile(front)
+    mtp._draft_back = mx.compile(back)
 
 
 def _fuse_gate_up(mlp: "nn.Module") -> None:
@@ -1022,6 +1060,19 @@ def _mtp_classes() -> tuple[type, type]:
             mask = create_attention_mask(x, cache=cache[0])
             return self.block(x, mask=mask, conv_mask=None, cache=cache, ids=None)
 
+        def draft_step(self, embed, token, residual, cache):
+            """One drafted position: `token` `[1, 1]` paired with `residual`, the
+            block's (or the main model's) residual of the position before it.
+            Returns the block's residual, to feed the next step, and the hidden
+            state the output matrix reads. Appends the position's rows to `cache`,
+            like `__call__`."""
+            if "_draft_front" not in self.__dict__:
+                residual = self(embed(token), residual, cache)
+                return residual, self.head(residual)
+            h, x, inject = self._draft_front(token, residual)
+            attended = self.block.self_attn(x, None, cache)
+            return self._draft_back(h, attended, inject)
+
     class DraftingModel(Qwen4ExpModel):
         def __call__(self, ids, cache=None, input_embeddings=None):
             n = len(self.layers)
@@ -1069,6 +1120,111 @@ def install_mtp(model: "nn.Module") -> None:
     new.mtp = MTP(model.args.text)
     model.model = new
     install_attention(model)
+
+
+# The rows of the output matrix a draft scores, most useful first: the tokens chad's
+# agent emits, then common source and prose tokens (tools/draft_vocab.py builds it).
+_DRAFT_VOCAB = "qwen4_draft_vocab.bin"
+DRAFT_HEAD_ROWS = 32768
+# Tokens the model emitted that the list lacks, kept for the session (the oldest
+# goes first past this many).
+_DRAFT_HEAD_EXTRA = 4096
+# Rounds between two rebuilds of the head for new tokens.
+_DRAFT_HEAD_REFRESH = 64
+
+
+class DraftHead:
+    """A slice of the output matrix for drafting.
+
+    A draft only needs a likely next token, and the verify decides what is kept, so
+    a draft may pick from fewer rows than the model's 248k: reading every row of
+    the 350 MB matrix is most of a draft's time. This holds `rows` rows of it (the
+    ranked list in `_DRAFT_VOCAB`), gathered once into a matrix of their own, and
+    the map from a row back to its token id. A token outside the slice can never be
+    drafted, so the round that needed it stops there; the engine reports the tokens
+    it commits (`note`), and one the slice lacks is added at the next `refresh`.
+
+    Only which drafts are right depends on any of this, never the output."""
+
+    def __init__(self, full: "nn.Module", ranked: "np.ndarray", rows: int,
+                 extra: int = _DRAFT_HEAD_EXTRA, refresh_every: int = _DRAFT_HEAD_REFRESH):
+        import numpy as np
+        self.full = full
+        self._extra_cap, self._refresh_every = extra, refresh_every
+        self.vocab = int(full.weight.shape[0])
+        self._base = ranked[:rows].astype(np.uint32)
+        self._have = set(self._base.tolist())
+        self._extra: dict[int, None] = {}
+        self._stale = False
+        self._since = 0
+        self._build()
+
+    def _build(self) -> None:
+        import mlx.core as mx
+        import numpy as np
+        ids = np.concatenate([self._base, np.fromiter(self._extra, np.uint32,
+                                                      len(self._extra))])
+        self.ids = mx.array(ids)
+        w = mx.contiguous(mx.take(self.full.weight, self.ids, axis=0))
+        mx.eval(w, self.ids)
+        GGUFLinear, _ = gguf_pack._module_classes()
+        self.linear = GGUFLinear(w, self.full.qtype, self.full.in_dims)
+        self._stale, self._since = False, 0
+
+    def __len__(self) -> int:
+        return int(self.ids.shape[0])
+
+    def note(self, token: int) -> None:
+        """`token` was committed: keep its row from the next refresh on."""
+        if token in self._have or not 0 <= token < self.vocab:
+            return
+        self._have.add(token)
+        self._extra[token] = None
+        if len(self._extra) > self._extra_cap:
+            oldest = next(iter(self._extra))
+            del self._extra[oldest]
+            self._have.discard(oldest)
+        self._stale = True
+
+    def refresh(self, force: bool = False) -> None:
+        """Rebuild for the noted tokens, at most every `refresh_every` calls (a
+        rebuild copies the whole slice) unless `force`."""
+        self._since += 1
+        if self._stale and (force or self._since >= self._refresh_every):
+            self._build()
+
+    def argmax(self, h: "mx.array") -> "mx.array":
+        """The token id (a scalar array) the slice scores highest for hidden `h`."""
+        import mlx.core as mx
+        return mx.take(self.ids, mx.argmax(self.linear(h).reshape(-1)))
+
+    def logits(self, h: "mx.array") -> "mx.array":
+        """Logits over the whole vocabulary, `[vocab]`: the slice's, and -inf for
+        every token outside it (a draft never proposes those)."""
+        import mlx.core as mx
+        sub = self.linear(h).reshape(-1)
+        out = mx.full((self.vocab,), -mx.inf, dtype=sub.dtype)
+        return mx.put_along_axis(out, self.ids.astype(mx.int32), sub, axis=0)
+
+
+def draft_head(model: "nn.Module", rows: int = DRAFT_HEAD_ROWS) -> Optional[DraftHead]:
+    """The draft head for `model`, or None to draft over the whole output matrix:
+    `rows` of 0, no MTP block, an output matrix that is not in GGUF blocks, or a
+    ranked list that does not fit this vocabulary."""
+    head = model.lm_head
+    if rows <= 0 or not has_mtp(model) or not gguf_pack.is_gguf_linear(head) \
+            or "gather" in head:
+        return None
+    import numpy as np
+    path = os.path.join(os.path.dirname(__file__), _DRAFT_VOCAB)
+    try:
+        ranked = np.fromfile(path, dtype="<u4")
+    except OSError:
+        return None
+    vocab = int(head.weight.shape[0])
+    if ranked.size == 0 or int(ranked.max()) >= vocab or min(rows, ranked.size) * 2 > vocab:
+        return None
+    return DraftHead(head, ranked, rows)
 
 
 def make_mtp_cache() -> list:

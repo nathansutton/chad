@@ -142,6 +142,8 @@ where = ["src"]
 # the code, wheel included.
 [tool.setuptools.package-data]
 "chad.parakeet" = ["LICENSE"]
+# The ranked token ids Qwen4's draft head scores (tools/draft_vocab.py builds it).
+"chad" = ["qwen4_draft_vocab.bin"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 # No "-q" here: CI/docs/agents all invoke `pytest -q` explicitly, and stacking the two

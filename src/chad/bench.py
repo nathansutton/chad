@@ -261,7 +261,9 @@ def main(argv=None, *,
     # Which drafter the decode ran with, and what it bought: a default that silently
     # fell back to plain decode reads the same as one that drafted, otherwise.
     if eng._mtp and eng.mtp_num_draft > 0:
-        drafter = f"MTP (depth {eng.mtp_num_draft})"
+        head = eng._draft_head
+        drafter = (f"MTP (depth {eng.mtp_num_draft}, "
+                   f"{f'{len(head)}-row draft head' if head is not None else 'full head'})")
     elif eng._dflash is not None:
         drafter = "DFlash"
     else:
