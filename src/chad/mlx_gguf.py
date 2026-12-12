@@ -30,6 +30,7 @@ memory: copying them into threadgroup memory at kernel start, as llama.cpp's ker
 measured flat to slightly slower on every format here (M4 Pro).
 """
 
+import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional, Protocol, Union, cast
 
@@ -454,6 +455,41 @@ def row_bytes(qtype: int, k: int) -> int:
     return k // fmt.block_values * fmt.block_bytes
 
 
+# The CPU fallback decodes at least this many rows per thread.
+_CPU_ROWS = 2048
+
+
+def _on_metal() -> bool:
+    """True where the Metal kernels can run. Elsewhere (Linux, mlx[cpu]) every entry
+    point falls back to gguf-py's numpy decoders: slow, but the same numbers, which is
+    what lets a model's graph be checked on a machine without Apple Silicon."""
+    import mlx.core as mx
+    return mx.metal.is_available()
+
+
+def _dequantize_cpu(w: "mx.array", qtype: int, k: int, dtype: "mx.Dtype") -> "mx.array":
+    """`dequantize` through gguf-py's numpy reference decoders (no Metal)."""
+    import mlx.core as mx
+    from gguf import GGMLQuantizationType
+    from gguf.quants import dequantize as np_dequantize
+    raw = np.asarray(w)
+    kind = GGMLQuantizationType(qtype)
+    rows = raw.shape[0]
+    if rows < 2 * _CPU_ROWS:
+        vals = np_dequantize(raw.reshape(-1), kind)
+    else:
+        # numpy releases the GIL inside the decoders' array ops, so slices of rows
+        # decode side by side: a whole expert tensor is over a hundred thousand rows.
+        from concurrent.futures import ThreadPoolExecutor
+        step = max(_CPU_ROWS, -(-rows // (os.cpu_count() or 1)))
+        with ThreadPoolExecutor() as pool:
+            parts = list(pool.map(
+                lambda i: np_dequantize(raw[i:i + step].reshape(-1), kind).reshape(-1),
+                range(0, rows, step)))
+        vals = np.concatenate(parts)
+    return mx.array(vals.reshape(rows, k)).astype(dtype)
+
+
 def dequantize(w: "mx.array", qtype: int, k: int, dtype: "mx.Dtype") -> "mx.array":
     """Expand a uint8 ``[R, row_bytes]`` GGUF weight into ``[R, k]`` of ``dtype``
     (float32 or bfloat16; bfloat16 is the float32 value rounded once)."""
@@ -463,6 +499,8 @@ def dequantize(w: "mx.array", qtype: int, k: int, dtype: "mx.Dtype") -> "mx.arra
     if w.dtype != mx.uint8 or w.ndim != 2 or w.shape[1] != rb:
         raise ValueError(f"expected uint8 [R, {rb}] for {FORMATS[qtype].name}, "
                          f"got {w.dtype} {tuple(w.shape)}")
+    if not _on_metal():
+        return _dequantize_cpu(w, qtype, k, dtype)
     chunks = k // 32
     (out,) = _kernel("deq", _SRC, ["w"], qtype)(
         inputs=[w],
@@ -608,6 +646,8 @@ def matmul(x: "mx.array", w: "mx.array", qtype: int, k: int) -> "mx.array":
     lead = x.shape[:-1]
     x2 = x.reshape(-1, k)
     m = x2.shape[0]
+    if not _on_metal():
+        return _matmul_expand(x2, w, qtype, k).reshape(*lead, n)
     if 2 < m <= MM_MAX_M and k % _MM_TK == 0:
         mt = (m + 7) // 8
         # In fp32: bf16 has no 65504, and its nearest value rounds up to fp16's inf.
@@ -637,8 +677,14 @@ def matmul(x: "mx.array", w: "mx.array", qtype: int, k: int) -> "mx.array":
     if m <= SLICE_MAX_M and k % _MM_TK == 0:
         parts = [matmul(x2[i:i + MM_MAX_M], w, qtype, k) for i in range(0, m, MM_MAX_M)]
         return mx.concatenate(parts, axis=0).reshape(*lead, n)
-    step = max(1, _EXPAND_BYTES // (x.dtype.size * k))
-    parts = [x2 @ dequantize(w[i:i + step], qtype, k, x.dtype).T
-             for i in range(0, n, step)]
-    out = parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=-1)
-    return out.reshape(*lead, n)
+    return _matmul_expand(x2, w, qtype, k).reshape(*lead, n)
+
+
+def _matmul_expand(x2: "mx.array", w: "mx.array", qtype: int, k: int) -> "mx.array":
+    """``x2 @ W.T`` by expanding W a slice of rows at a time: the path for widths no
+    kernel covers, and the only one without Metal."""
+    import mlx.core as mx
+    step = max(1, _EXPAND_BYTES // (x2.dtype.size * k))
+    parts = [x2 @ dequantize(w[i:i + step], qtype, k, x2.dtype).T
+             for i in range(0, w.shape[0], step)]
+    return parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=-1)

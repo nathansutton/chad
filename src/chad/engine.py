@@ -184,6 +184,11 @@ def peek_kv_footprint(model_id: str) -> tuple:
         with open(cfg_path) as f:
             cfg = json.load(f)
         tc = cfg.get("text_config", cfg)
+        from . import gguf_qwen4
+        if gguf_qwen4.is_pack(cfg):
+            # fp16 attention and indexer rows (no quantized cache for this graph); the
+            # first split is what loads, the table stays on disk.
+            return gguf_qwen4.kv_bytes_per_token(tc), gguf_qwen4.file_size(cfg), 0
         n_layers = int(tc.get("num_hidden_layers") or 0)
         types = tc.get("layer_types") or []
         if types:
@@ -425,6 +430,15 @@ class _KeyedSampler:
         return mx.random.categorical(scaled, key=sub)
 
 
+def _is_attention_cache(c) -> bool:
+    """True for a cache layer that grows a row per token and trims by offset: a plain
+    or quantized KVCache, or Qwen4's pair of KVCaches."""
+    if isinstance(c, (cache_utils.KVCache, cache_utils.QuantizedKVCache)):
+        return True
+    return (isinstance(c, cache_utils.CacheList)
+            and all(type(m) is cache_utils.KVCache for m in c.caches))
+
+
 @dataclass
 class Engine:
     model_id: str = "mlx-community/Qwen2.5-Coder-3B-Instruct-4bit"
@@ -541,6 +555,13 @@ class Engine:
     # A chat-template default the loaded weights need overridden (the Prism pack's
     # template says xhigh where the shipped model's says medium); None = the template's.
     reasoning_effort_default: Optional[str] = field(init=False, default=None)
+    # The efforts the loaded model's template accepts, when its loader knows them
+    # (None: unchecked). The agent drops a setting outside them instead of letting
+    # every render raise.
+    reasoning_efforts: Optional[tuple[str, ...]] = field(init=False, default=None)
+    # True once a Qwen4 GGUF is loaded (gguf_qwen4): mlx-lm's qwen4_exp graph, whose
+    # attention layers cache a pair (keys/values + the QSA indexer's keys).
+    _qwen4: bool = field(init=False, default=False)
     _cache: Any = field(init=False, default=None)
     _cached_ids: list = field(init=False, default_factory=list)
     # Token ids generated in the CURRENT turn, for the presence penalty. Reset at
@@ -660,10 +681,19 @@ class Engine:
         self._model_path = path
         self._load_weights(path)
         self._read_model_shape(path)
+        _log_mlx_provenance()
+        if self._qwen4:
+            # None of the kernels below were written for this graph: the fast path
+            # and the drafter are the 27B's, and the quantized-KV kernel replaces a
+            # bare KVCache where Qwen4 keeps a pair (attention + indexer) per layer.
+            self._resolve_kv_bits(False)
+            self._install_memory_clamp()
+            self._reset_cache()
+            self.kv_bytes_per_token = self._measure_kv_bytes_per_token()
+            return time.time() - t0
         # Decode fast-path (fused projections + compiled S=1 layer step) for the
         # dense qwen3_5 hybrid; silent no-op on any other model or on failure.
         from . import mlx_fastpath
-        _log_mlx_provenance()
         self.fastpath = mlx_fastpath.install(self.model, model_path=path)
         if not self.fastpath and not config.flag("CHAD_NO_FASTPATH"):
             # install() says why when it declines a Prism pack or fails outright;
@@ -717,6 +747,9 @@ class Engine:
         with prism_pack.quiet_tokenizer_load() if prism else contextlib.nullcontext():
             self.tok = load_tokenizer(model_path, eos_token_ids=eos)
         override, self.effective_ctx = self._ctx_override(path)
+        from . import gguf_pack, gguf_qwen4
+        if (prism or gguf_pack.is_gguf_pack(cfg)) and not gguf_pack.legacy_mlx_lm():
+            raise RuntimeError(gguf_pack.LEGACY_MODEL_MESSAGE)
         if prism:
             if override:
                 cfg = {**cfg, "text_config": {**cfg["text_config"], **override}}
@@ -728,7 +761,15 @@ class Engine:
             return
         # A GGUF model directory names a file of llama.cpp blocks; mlx-lm would find
         # no safetensors at all. chad's own loader keeps the blocks as they are.
-        from . import gguf_pack
+        if gguf_qwen4.is_pack(cfg):
+            self.model = gguf_qwen4.load_dir(str(model_path), cfg)
+            self.reasoning_effort_default = gguf_qwen4.REASONING_EFFORT_DEFAULT
+            self.reasoning_efforts = gguf_qwen4.REASONING_EFFORTS
+            self._qwen4 = True
+            # Qwen4 drafts with its own MTP head (to come), never DFlash: memory on a
+            # 24 GB Mac has no room for a second drafter.
+            self.dflash = False
+            return
         if gguf_pack.is_gguf_pack(cfg):
             if override:
                 cfg = {**cfg, "text_config": {**cfg["text_config"], **override}}
@@ -769,6 +810,12 @@ class Engine:
         unfused path — the user asked, warn but obey). Draft-model (speculative)
         setups stay fp16: that path was never validated against a quantized
         cache."""
+        if self._qwen4:
+            if self.kv_bits:
+                log.warning("KV cache: kv_bits=%s ignored; Qwen4's attention cache "
+                            "stays fp16 (no quantized kernel for it yet)", self.kv_bits)
+            self.kv_bits = None
+            return
         from . import mlx_qsdpa
         gqa = self._n_attn_heads // self._n_kv_heads if self._n_kv_heads else 0
         covered = qsdpa_ok and mlx_qsdpa.covers(self._head_dim, gqa)
@@ -835,9 +882,10 @@ class Engine:
             # are uint32, so take the first float parameter rather than guess.
             # SAFETY: tree_flatten yields (path, array) pairs; the stub types it
             # loosely enough that mypy reads the element as a str.
-            dt = next((p.dtype for _, p in tree_flatten(  # type: ignore[misc]
-                self.model.parameters())
-                if p.dtype in (mx.float16, mx.bfloat16)), None)
+            params: list = [p for _, p in tree_flatten(  # type: ignore[misc, str-unpack]
+                self.model.parameters())]
+            dt = next((p.dtype for p in params
+                       if p.dtype in (mx.float16, mx.bfloat16)), None)
             if dt is None:
                 return
             t0 = time.time()
@@ -886,7 +934,7 @@ class Engine:
             self._prefill(list(range(100, 100 + probe)))
             mx.eval([c.state for c in self._cache])
             bpt = 0.0
-            for c in self._cache:
+            for c in self._attention_leaves():
                 if isinstance(c, (cache_utils.KVCache, cache_utils.QuantizedKVCache)):
                     for entry in (c.keys, c.values):
                         arrs = entry if isinstance(entry, (tuple, list)) else (entry,)
@@ -953,14 +1001,17 @@ class Engine:
         # draft quality injected so accept, partial-accept and total-rejection are all
         # exercised; the trimmable PLD path is covered in test_engine.py tier 2.) That
         # un-gates PLD on a cache `can_trim_prompt_cache` calls non-trimmable.
+        # Qwen4's attention layers hold a CacheList of two KVCaches (keys/values, and
+        # the QSA indexer's raw keys with each block's pooled key written at its last
+        # row). Both trim by offset, and a row of either depends only on rows at or
+        # before it, so trim + re-feed rewrites exactly what it dropped: the same
+        # rollback applies (tests/test_engine_qwen4.py).
         self._pld_hybrid = (
             not self._trimmable
             and bool(self._cache)
-            and all(isinstance(c, (cache_utils.KVCache, cache_utils.ArraysCache,
-                                   cache_utils.QuantizedKVCache))
+            and all(isinstance(c, cache_utils.ArraysCache) or _is_attention_cache(c)
                     for c in self._cache)
-            and any(isinstance(c, (cache_utils.KVCache, cache_utils.QuantizedKVCache))
-                    for c in self._cache)
+            and any(_is_attention_cache(c) for c in self._cache)
         )
 
     # -- on-disk KV checkpoints -------------------------------------------
@@ -1179,9 +1230,19 @@ class Engine:
             c.cache = list(arrs)
 
     def _trim_kv(self, n):
-        kv = [c for c in self._cache
-              if isinstance(c, (cache_utils.KVCache, cache_utils.QuantizedKVCache))]
+        kv = [c for c in self._cache if _is_attention_cache(c)]
         cache_utils.trim_prompt_cache(kv, n)
+
+    def _attention_leaves(self) -> list:
+        """Every cache object that grows a row per token: each attention layer's
+        cache, or the members of the pair a Qwen4 layer keeps."""
+        out = []
+        for c in self._cache or []:
+            if isinstance(c, cache_utils.CacheList):
+                out.extend(c.caches)
+            elif not isinstance(c, cache_utils.ArraysCache):
+                out.append(c)
+        return out
 
     def _take_rewind_snapshot(self, pos: int) -> None:
         """Capture the turn-boundary rewind point: the recurrent state as of `pos`
@@ -1541,7 +1602,12 @@ class Engine:
         if any(type(c) is cache_utils.QuantizedKVCache for c in self._cache):
             return None
         snap = []
-        for c in self._cache:
+        # A CacheList's own attributes are just its members: snapshot those, whose
+        # offsets are what a failed chunk leaves advanced.
+        leaves = [c for c in self._cache if not isinstance(c, cache_utils.CacheList)]
+        leaves += [m for c in self._cache if isinstance(c, cache_utils.CacheList)
+                   for m in c.caches]
+        for c in leaves:
             d = {k: (list(v) if isinstance(v, list) else v)
                  for k, v in c.__dict__.items()}
             snap.append((c, d))
@@ -1762,7 +1828,7 @@ class Engine:
         # available for quote-heavy workloads
         # (file rewrites, large verbatim edits) where recurrence is the norm.
         if (config.flag("CHAD_USE_PLD") and self.prompt_lookup and self.pld_wide
-                and self._pld_hybrid and not self._trimmable):
+                and self._pld_hybrid and not self._trimmable and not self._qwen4):
             return self._generate_pld_wide(prompt_ids, max_tokens, on_token,
                                            stop_texts, should_stop, on_prefill,
                                            on_prefill_progress, stop_condition,
@@ -1980,7 +2046,7 @@ class Engine:
         the ledger's length (the recurrent layers have no position to check, but advance
         in the same forwards); otherwise it is dropped."""
         ledger = self._cached_ids if fed_ids is None else fed_ids
-        offsets = [c.offset for c in self._cache if hasattr(c, "offset")]
+        offsets = [c.offset for c in self._attention_leaves() if hasattr(c, "offset")]
         if offsets and all(o == len(ledger) for o in offsets):
             self._cached_ids = list(ledger)
         else:

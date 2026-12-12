@@ -13,7 +13,7 @@ import os
 import re
 import sys
 import time
-from typing import Callable
+from typing import Callable, Optional
 
 from . import (
     ambient,
@@ -580,6 +580,7 @@ class Agent:
         # the template's own default, and the argument is not passed at all, so
         # templates without the knob are unaffected. See _render.
         self.reasoning_effort = config.env_str("CHAD_REASONING_EFFORT") or None
+        self._effort_warned = False   # an effort the template rejects is reported once
         # Degenerate-repetition stop (see guardrails.degenerate_tail): default ON —
         # it only fires on output that is already garbage (a literal decode loop), so
         # unlike the think-budget there is no capability trade. A/B off via env.
@@ -840,10 +841,37 @@ class Agent:
         self._split_ok = ok
         return ok
 
-    def _template_extra(self) -> dict:
+    def _template_extra(self, thinking: Optional[bool] = None) -> dict:
         """The template kwargs beyond messages/tools/thinking: the reasoning effort,
-        when one is set (the user's, else the engine's loader-carried default)."""
+        when one is set (the user's, else the engine's loader-carried default).
+
+        A model whose loader names its efforts (`engine.reasoning_efforts`, Qwen4)
+        has a template that raises on an unknown effort and on one that contradicts
+        `enable_thinking` (thinking off with any effort but `off`; thinking on with
+        `off`). For those, the effort follows this render's `thinking` (None: the
+        agent's): dropped on a no-think render, where `enable_thinking=False` already
+        means off, and dropped with a warning when it is `off` on a thinking one (use
+        --no-think for that). Other models get the effort as before, byte for byte."""
         effort = self.reasoning_effort or self.engine.reasoning_effort_default
+        allowed = self.engine.reasoning_efforts
+        if not (effort and allowed):
+            return {"reasoning_effort": effort} if effort else {}
+        if thinking is None:
+            thinking = self.thinking
+        why = None
+        if effort not in allowed:
+            # e.g. the 27B's `medium` on Qwen4.
+            why = (f"reasoning effort {effort!r} is not one of this model's "
+                   f"{', '.join(allowed)}; using the template's default")
+        elif thinking and effort == "off":
+            why = "reasoning effort 'off' with thinking on; use --no-think to turn it off"
+        if why is not None:
+            if not self._effort_warned:
+                log.warning(why)
+                self._effort_warned = True
+            effort = self.engine.reasoning_effort_default
+        if not thinking:
+            return {}
         return {"reasoning_effort": effort} if effort else {}
 
     def _render(self, thinking: bool = None):
@@ -875,7 +903,7 @@ class Agent:
         # it would not be a prefix of the prompt.
         ids = self._template_ids(self.engine.tok.apply_chat_template(
             messages, tools=self._active_schemas(), add_generation_prompt=True,
-            enable_thinking=thinking, **self._template_extra(),
+            enable_thinking=thinking, **self._template_extra(thinking),
         ))
         # Debug hook (env-gated, off by default): dump the first decoded render so a
         # rendered-prompt difference across environments can be diffed. Best-effort.

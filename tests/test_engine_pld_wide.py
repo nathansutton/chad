@@ -17,6 +17,7 @@ transition. Each mode below pins one of them:
               the draft only fires if d[0] equals the materialized sample
 """
 
+import importlib.util
 import os
 import sys
 
@@ -26,6 +27,12 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 mx = pytest.importorskip("mlx.core")
 pytest.importorskip("mlx_lm")
+
+# The module under test targets the Qwen3.8-27B graph as mlx-lm 0.31 laid it out.
+pytestmark = pytest.mark.skipif(
+    importlib.util.find_spec("mlx_lm.models.rope_utils") is None,
+    reason="27B kernel stack: written against mlx-lm 0.31's layout, which the pinned "
+    "mlx-lm no longer has (see gguf_pack.LEGACY_MODEL_MESSAGE)")
 
 from mlx_lm.models import cache as cache_utils  # noqa: E402
 

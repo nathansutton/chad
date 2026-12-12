@@ -439,6 +439,7 @@ CHAD_NO_PREFIX_CACHE=1      chad  # measurement: full re-prefill every step (muc
 CHAD_NO_KV_RESUME=1         chad  # a quit writes no KV checkpoint; a resume re-reads the transcript
 CHAD_NO_SKILLS=1            chad  # no Agent Skill discovery, so no /<skill> resolves
 CHAD_NO_FASTPATH=1          chad  # A/B: no fused-projection decode fast path (speed only)
+CHAD_QWEN4_DENSE_EXPERTS=1  chad  # A/B: expand Qwen4's routed experts instead of the block kernel
 CHAD_NO_DESTRUCTIVE_GUARD=1 chad  # unsafe: no screen for rm -rf ~, mkfs, dd of=/dev/…, curl | sh
 CHAD_NO_SEATBELT=1          chad  # unsafe: no macOS Seatbelt sandbox for yolo bash
 CHAD_NO_ENV_GUARD=1         chad  # bash children inherit credential-shaped env vars
@@ -463,6 +464,10 @@ CHAD_PROTECT_GIT=1          chad  # also write-deny .git inside the yolo sandbox
   filtered.
 - **`CHAD_NO_FASTPATH`** is a no-op on any checkpoint the fast path does not cover; it is
   a bisection knob, not something to run with.
+- **`CHAD_QWEN4_DENSE_EXPERTS`** changes how Qwen4's expert projections are multiplied at
+  decode, not what they compute: with it set, the picked experts are expanded to floats
+  each token (the path prefill always takes) instead of multiplied from their GGUF blocks.
+  It is slower; it is there to tell a kernel fault from a model fault.
 
 chad sets no `MLX_*` runtime variables: `MLX_METAL_FAST_SYNCH`, `MLX_MAX_OPS_PER_BUFFER`
 and `MLX_MAX_MB_PER_BUFFER` were each measured end-to-end and every setting was slower

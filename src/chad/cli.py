@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """chad — a local, MLX-backed, Claude-Code-style coding agent.
 
-One model (Qwen3.8-27B, with its DFlash2 drafter), one entrypoint, run with uv:
+One model (Qwen4-35B-A3B), one entrypoint, run with uv:
 
     uv run chad                                # interactive full-screen TUI
     uv run chad "fix the bug in greet.py"      # one-shot, headless
@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from types import FrameType
 from typing import TYPE_CHECKING, Callable, Optional, TypeVar
 
-from . import config, gguf_pack, guardrails, levers
+from . import config, gguf_pack, gguf_qwen4, guardrails, levers
 from .base_engine import BackendError
 from .diag import log
 
@@ -40,28 +40,24 @@ if TYPE_CHECKING:
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _PROJECT_ROOT = os.path.dirname(os.path.dirname(_HERE))
 
-# The shipped model: one of Unsloth's GGUF files of Qwen3.8-27B, read from their repo
-# as it is. Qwen3.8-27B is `qwen3_5` — DENSE (64 layers: 48 GatedDeltaNet + 16 full
-# attention), so every parameter is on the critical path for every token and the
-# quantization recipe decides both the quality and the window. Unsloth's recipe is
-# i-quants and K-quants fitted against an importance matrix, which MLX's affine
-# `scale * q + bias` container cannot hold: re-quantizing threw the gain away (their
-# file 9/9 on the agent tasks that chad's own MLX repack of the same bits passed 6/9
-# and the ternary pack 4/9), so chad decodes the GGUF blocks natively (gguf_pack.py,
-# mlx_gguf.py). UD-Q3_K_XL is the best file measured: ~13.2 GB resident, ~74k of
-# context on 24 GB with the drafter. The lighter UD-IQ3_XXS (10.9 GB, ~138k) is one
-# `--model` away, and this one constant is the whole switch. The drafter and the
-# tokenizer come from the 1.2 GB sidecar repo `gguf_pack.TOKENIZER_DONOR`, which
-# carries no target weights.
-_HF_MODEL = f"{gguf_pack.HUB_REPO}/Qwen3.8-27B-UD-Q3_K_XL.gguf"
-# A dev clone that already has the file locally should use it rather than re-download
-# — prefer this path when present.
-_LOCAL_MODEL = os.path.join(_PROJECT_ROOT, "models", "Qwen3.8-27B-UD-Q3_K_XL.gguf")
+# The shipped model: Unsloth's UD-IQ2_M GGUF of Qwen4-35B-A3B, read from their repo as
+# it is. Qwen4-35B-A3B is mlx-lm's `qwen4_exp`: 40 layers (30 GatedDeltaNet + 10 sparse
+# attention), a 256-expert MoE that runs 8 experts and a shared one per token, hyper-
+# connections, and an n-gram table. Unsloth's quants are i-quants and K-quants fitted
+# against an importance matrix, which MLX's affine container cannot hold, so chad decodes
+# the GGUF blocks natively (gguf_qwen4.py, mlx_gguf.py). The file is two splits: the
+# model (15.1 GB, resident) and the n-gram table (11.5 GB, memory-mapped from disk, a
+# few rows read per token). The tokenizer is Qwen's own `tokenizer-compat` (13 MB).
+# The lighter quants (UD-IQ2_S 14.0, UD-IQ2_XS 13.0, UD-IQ2_XXS 11.9 GB) are one
+# `--model` away: `gguf_qwen4.hub_file("UD-IQ2_XXS")` is the spelling.
+_HF_MODEL = gguf_qwen4.hub_file()
+# A dev clone that already has both splits locally should use them rather than
+# re-download — prefer this path when present.
+_LOCAL_MODEL = os.path.join(_PROJECT_ROOT, "models", os.path.basename(_HF_MODEL))
 # chad targets 24 GB Apple Silicon and nothing smaller. Below this the model still
-# loads, but the context governor has little left to spend after ~13.2 GB of weights,
-# the ~1.2 GB drafter and the ~2 GB prefill transient, so the window shrinks toward
-# its floor. We warn and proceed rather than refuse: the harness advises, the caller
-# decides.
+# loads, but the context governor has little left to spend after ~15.1 GB of weights
+# and the prefill transient, so the window shrinks toward its floor. We warn and
+# proceed rather than refuse: the harness advises, the caller decides.
 _MIN_RAM_GB = 23.5
 
 
@@ -549,9 +545,11 @@ def _pick_model(spec=None, *, host: Host = HOST, local_model: str = _LOCAL_MODEL
                 sys.stderr.write(
                     f"chad: could not prepare the GGUF file '{gguf}'\n"
                     f"  cause: {type(e).__name__}: {e}\n"
-                    "  fix:   chad reads GGUF files of Qwen3.8-27B. The first use of a file\n"
-                    "         fetches its tokenizer (1.2 GB) and writes under ~/.cache/chad,\n"
-                    "         so it needs a network connection once and a writable cache.\n")
+                    "  fix:   chad reads GGUF files of Qwen4-35B-A3B: the first split\n"
+                    "         (…-00001-of-00002.gguf) with the second beside it. The first\n"
+                    "         use of a file fetches its tokenizer (13 MB) and writes under\n"
+                    "         ~/.cache/chad, so it needs a network connection once and a\n"
+                    "         writable cache.\n")
                 sys.exit(1)
         return spec, f"explicitly requested ({source} override)"
     ram = host.ram_gb()
@@ -559,17 +557,20 @@ def _pick_model(spec=None, *, host: Host = HOST, local_model: str = _LOCAL_MODEL
         got = "undetectable" if ram is None else f"{ram:.0f} GB"
         sys.stderr.write(
             f"chad: RAM {got}, below the ~{_MIN_RAM_GB:.0f} GB chad is built for. The "
-            f"model needs ~14 GB resident plus its KV cache, so expect a small context "
+            f"model needs ~15 GB resident plus its KV cache, so expect a small context "
             f"window and possible thrashing. Proceeding.\n")
     return _resolve(local_model, _HF_MODEL), "default"
 
 
 def _model_download_gb(model_id):
     """Approximate download size in GiB (for the disk preflight and the confirm prompt
-    — display honesty, not accounting). A hub GGUF is its file plus the 1.2 GB drafter
-    and tokenizer sidecar (`gguf_pack.hub_download_gb`; the shipped Q3_K_XL is ~14.4).
-    An arbitrary `--model` repo is unknowable ahead of the resolve, so it gets the
-    figure of the last packed default, ~7.2 GB of weights plus a bundled drafter."""
+    — display honesty, not accounting). A Qwen4 hub GGUF is its two splits
+    (`gguf_qwen4.hub_download_gb`; the shipped UD-IQ2_M is 15.1 + 11.5). Any other hub
+    GGUF is its file plus a sidecar (`gguf_pack.hub_download_gb`). An arbitrary
+    `--model` repo is unknowable ahead of the resolve, so it gets the figure of the
+    last packed default, ~7.2 GB of weights plus a bundled drafter."""
+    if gguf_qwen4.is_hub_spec(model_id):
+        return gguf_qwen4.hub_download_gb(model_id)
     if gguf_pack.hub_spec(model_id) is not None:
         return gguf_pack.hub_download_gb(model_id)
     return 8.3
@@ -587,8 +588,10 @@ def _cached_weights_complete(
     state except hand-deleting the cache. So verify what the loader will actually
     read: every shard the index names, or a single-file/loose layout on disk. A hub
     GGUF (`owner/repo/file.gguf`) is complete when the file and its drafter/tokenizer
-    sidecar are both cached.
+    sidecar are both cached; a Qwen4 one when both splits and the tokenizer are.
     """
+    if gguf_qwen4.is_hub_spec(model_id):
+        return gguf_qwen4.hub_cached(model_id, cached_file)
     if gguf_pack.hub_spec(model_id) is not None:
         return gguf_pack.hub_cached(model_id, cached_file)
     index = cached_file(model_id, "model.safetensors.index.json")
@@ -621,14 +624,16 @@ def _ensure_model(model_id, *, host: Host = HOST):
         return  # a local path — nothing to fetch
     hub = gguf_pack.hub_spec(model_id)
     if hub is None and gguf_pack.resolve_file(model_id) is not None:
-        return  # a local GGUF file; the drafter is borrowed at load if it is missing
+        return  # a local GGUF file: nothing to fetch but its tokenizer, at load
     from huggingface_hub import snapshot_download
     if _cached_weights_complete(model_id, cached_file=host.cached_file):
         return  # already in the HF cache
     need_gb = _model_download_gb(model_id)
-    # The first load of a hub GGUF saves the converted model beside its pack (the same
-    # blocks again, so later starts skip the conversion): the file's size once more.
-    repack_gb = need_gb - gguf_pack.SIDECAR_GB if hub is not None else 0.0
+    # The first load of a 27B hub GGUF saves the converted model beside its pack (the
+    # same blocks again, so later starts skip the conversion): the file's size once
+    # more. A Qwen4 GGUF loads from the file as it is.
+    qwen4 = gguf_qwen4.is_hub_spec(model_id)
+    repack_gb = need_gb - gguf_pack.SIDECAR_GB if hub is not None and not qwen4 else 0.0
     hf_home = os.environ.get("HF_HOME", "~/.cache/huggingface")
     free_gb = host.free_disk_gb(hf_home)
     # need + 2 GB headroom: the HF cache writes temp blobs beside the final files.
@@ -677,7 +682,9 @@ def _ensure_model(model_id, *, host: Host = HOST):
     else:
         sys.stderr.write("[headless: downloading automatically]\n")
     try:
-        if hub is not None:
+        if qwen4:
+            gguf_qwen4.fetch_hub(model_id)  # both splits and the tokenizer
+        elif hub is not None:
             gguf_pack.fetch_hub(model_id)  # the file and its sidecar; tqdm to stderr
         else:
             snapshot_download(model_id)  # tqdm progress to stderr
@@ -713,7 +720,7 @@ def model_load_guidance(model_id: str, err: Exception) -> list[str]:
                   "         unset CHAD_MODEL to fall back to the Hugging Face download."]
     else:
         lines += ["  fix:   a partial/corrupt download or not enough free RAM. Re-run (the HF",
-                  "         download resumes). chad needs ~13 GB resident for weights alone,",
+                  "         download resumes). chad needs ~15 GB resident for weights alone,",
                   "         so close other memory-hungry apps before retrying."]
     return lines
 
@@ -1105,7 +1112,7 @@ def _main(argv, host, load_backend, interrupt):
     apply_sampler_preset(eng, thinking=not args.no_think)
     apply_sampler_env(eng)
 
-    # The full-screen TUI loads the 11 GB of weights on a BACKGROUND thread so the banner
+    # The full-screen TUI loads the 15 GB of weights on a BACKGROUND thread so the banner
     # + input come up in ~0.6 s and you can read/queue while it loads (the load itself is
     # disk-bound and can't be made faster). Headless one-shot and the plain --repl still
     # load synchronously — there's nothing to interact with until the model answers, and

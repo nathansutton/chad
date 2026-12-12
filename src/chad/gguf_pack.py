@@ -43,7 +43,7 @@ import json
 import os
 import shutil
 from dataclasses import asdict, dataclass
-from typing import TYPE_CHECKING, Callable, Optional, cast
+from typing import TYPE_CHECKING, Callable, Optional, Protocol, cast
 
 from .diag import log
 
@@ -73,6 +73,26 @@ REASONING_EFFORT_DEFAULT = "medium"
 # it is part of the directory's name, so a stale directory is never reused.
 _SCHEMA = 3
 _KEY = "chad_gguf"
+
+
+# mlx-lm moved every model into its own package (ml-explore/mlx-lm#2082, after 0.32.2).
+# The Qwen3.8-27B loaders and kernels were written against the layout before it
+# (`language_model.model.layers`, `models.rope_utils`, `models.base`'s attention) and
+# are not ported: the Qwen4 graph needs the new one, and one environment holds one
+# mlx-lm.
+LEGACY_MODEL_MESSAGE = (
+    "this build of chad runs Qwen4-35B-A3B; Qwen3.8-27B packs need the mlx-lm that "
+    "chad 2.5.0 pins. Use `uvx chad-code==2.5.0` for the 27B, or leave --model and "
+    "CHAD_MODEL unset for the default.")
+
+
+def legacy_mlx_lm() -> bool:
+    """True when the installed mlx-lm still has the layout the 27B code targets."""
+    import importlib.util
+    try:
+        return importlib.util.find_spec("mlx_lm.models.rope_utils") is not None
+    except ModuleNotFoundError:
+        return False
 
 
 def is_gguf_pack(config: dict) -> bool:
@@ -210,6 +230,19 @@ class Geometry:
     eos: int
 
 
+class HeadGeometry(Protocol):
+    """The linear-attention head counts the value-head permutations read: what this
+    loader's `Geometry` and `gguf_qwen4.Geometry` share."""
+    @property
+    def k_heads(self) -> int: ...
+    @property
+    def v_heads(self) -> int: ...
+    @property
+    def k_head_dim(self) -> int: ...
+    @property
+    def v_head_dim(self) -> int: ...
+
+
 def _field(reader, key: str):
     f = reader.fields.get(key)
     if f is None:
@@ -307,7 +340,7 @@ def text_config(g: Geometry) -> dict:
 
 # ---------------------------------------------------------------- value-head order
 
-def v_head_order(g: Geometry, head_dim: int) -> "np.ndarray":
+def v_head_order(g: HeadGeometry, head_dim: int) -> "np.ndarray":
     """Index array that takes a TILED value-head axis (as stored) to grouped order:
     `grouped = tiled[idx]`. Also the gather that feeds `out_proj`: the grouped
     activation, taken at this index, lands in the stored (tiled) column order...
@@ -318,7 +351,7 @@ def v_head_order(g: Geometry, head_dim: int) -> "np.ndarray":
             .reshape(per_k, g.k_heads, head_dim).transpose(1, 0, 2).reshape(-1))
 
 
-def out_proj_gather(g: Geometry) -> "np.ndarray":
+def out_proj_gather(g: HeadGeometry) -> "np.ndarray":
     """`x_tiled = x_grouped[idx]`: the activation permutation in front of `out_proj`,
     whose stored columns are in tiled value-head order."""
     import numpy as np
@@ -386,7 +419,7 @@ def place(name: str, g: Geometry) -> Optional[Placement]:
     raise ValueError(f"unmapped GGUF tensor {name!r}")
 
 
-def row_order(p: Placement, g: Geometry, rows: int) -> Optional["np.ndarray"]:
+def row_order(p: Placement, g: HeadGeometry, rows: int) -> Optional["np.ndarray"]:
     """The row permutation that takes the stored rows to mlx-lm's order, or None."""
     import numpy as np
     if p.row_perm == "v1":
@@ -427,6 +460,9 @@ def materialize(gguf_path: str, cache_root: Optional[str] = None,
     finds whole tokenizer files."""
     import gguf
 
+    from . import gguf_qwen4
+    if gguf_qwen4.is_qwen4_file(gguf_path):
+        return gguf_qwen4.materialize(gguf_path, cache_root, donor_dir)
     gguf_path = os.path.abspath(gguf_path)
     st = os.stat(gguf_path)
     stamp = {"file": gguf_path, "size": st.st_size, "mtime_ns": st.st_mtime_ns,

@@ -8,6 +8,7 @@ the rotation itself is checked against a hand-computed Hadamard round-trip on a
 tiny synthetic pack — no 8.6 GB download.
 """
 
+import importlib.util
 import json
 import math
 import os
@@ -19,6 +20,12 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 mx = pytest.importorskip("mlx.core")
 pytest.importorskip("mlx_lm")
+
+# The module under test targets the Qwen3.8-27B graph as mlx-lm 0.31 laid it out.
+pytestmark = pytest.mark.skipif(
+    importlib.util.find_spec("mlx_lm.models.rope_utils") is None,
+    reason="27B kernel stack: written against mlx-lm 0.31's layout, which the pinned "
+    "mlx-lm no longer has (see gguf_pack.LEGACY_MODEL_MESSAGE)")
 
 from chad import prism_pack  # noqa: E402
 

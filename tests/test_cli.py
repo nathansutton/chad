@@ -178,11 +178,20 @@ def test_pick_model_small_box_warns(monkeypatch, capsys, tmp_path):
     check("24 GB box does not warn", capsys.readouterr().err == "")
 
 
+# A hub GGUF outside the Qwen4 repo: one file plus the drafter/tokenizer sidecar, the
+# layout the 27B shipped in.
+_SIDECAR_GGUF = "unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-UD-Q3_K_XL.gguf"
+
+
 def test_model_download_gb():
-    from chad import gguf_pack
+    from chad import gguf_pack, gguf_qwen4
     shipped = cli._model_download_gb(cli._HF_MODEL)
-    check("shipped file -> its size plus the sidecar", shipped == 13.2 + gguf_pack.SIDECAR_GB,
+    check("shipped file -> its first split plus the table", shipped == 15.1 + gguf_qwen4.TABLE_GB,
           shipped)
+    check("another quant of it is sized from the list",
+          cli._model_download_gb(gguf_qwen4.hub_file("UD-IQ2_XXS")) == 11.9 + gguf_qwen4.TABLE_GB)
+    check("a sidecar GGUF -> its size plus the sidecar",
+          cli._model_download_gb(_SIDECAR_GGUF) == 13.2 + gguf_pack.SIDECAR_GB)
     check("an unknown hub file offline falls back to the heaviest known",
           cli._model_download_gb("unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-UD-Q8_0.gguf")
           == 14.3 + gguf_pack.SIDECAR_GB)
@@ -192,11 +201,37 @@ def test_model_download_gb():
 def test_default_model_is_a_hub_gguf():
     """The shipped model is one of Unsloth's files, named inside their repo, and the
     dev clone's local shortcut is the same file under models/."""
-    from chad import gguf_pack
-    check("default is owner/repo/file.gguf",
-          gguf_pack.hub_spec(cli._HF_MODEL) == (gguf_pack.HUB_REPO, "Qwen3.8-27B-UD-Q3_K_XL.gguf"),
+    from chad import gguf_pack, gguf_qwen4
+    first = "Qwen4-35B-A3B-UD-IQ2_M-00001-of-00002.gguf"
+    check("default is owner/repo/dir/file.gguf",
+          gguf_pack.hub_spec(cli._HF_MODEL) == (gguf_qwen4.HUB_REPO, f"UD-IQ2_M/{first}"),
           cli._HF_MODEL)
-    check("local shortcut is the same file", cli._LOCAL_MODEL.endswith("Qwen3.8-27B-UD-Q3_K_XL.gguf"))
+    check("it is the first split, with the table beside it",
+          gguf_qwen4.table_path(cli._HF_MODEL).endswith("-00002-of-00002.gguf"))
+    check("local shortcut is the same file", cli._LOCAL_MODEL.endswith(first))
+
+
+def test_cached_weights_complete_for_the_shipped_gguf():
+    """The shipped model is downloaded when both splits and the tokenizer files are
+    cached: the first split alone would fail at load for want of its table."""
+    from chad import gguf_qwen4
+    have = set()
+
+    def fake_cache(repo, filename):
+        return f"/c/{filename}" if (repo, filename) in have else None
+
+    def complete():
+        return cli._cached_weights_complete(cli._HF_MODEL, cached_file=fake_cache)
+
+    stem = "UD-IQ2_M/Qwen4-35B-A3B-UD-IQ2_M"
+    check("nothing cached", complete() is False)
+    have.add((gguf_qwen4.HUB_REPO, f"{stem}-00001-of-00002.gguf"))
+    check("first split alone is not complete", complete() is False)
+    have.add((gguf_qwen4.HUB_REPO, f"{stem}-00002-of-00002.gguf"))
+    check("both splits without the tokenizer are not complete", complete() is False)
+    have.update((gguf_qwen4.TOKENIZER_DONOR, f"tokenizer-compat/{f}")
+                for f in gguf_qwen4._TOKENIZER_FILES)
+    check("both splits + tokenizer is complete", complete() is True)
 
 
 def test_cached_weights_complete_for_a_hub_gguf():
@@ -209,7 +244,7 @@ def test_cached_weights_complete_for_a_hub_gguf():
         return f"/c/{filename}" if (repo, filename) in have else None
 
     def complete():
-        return cli._cached_weights_complete(cli._HF_MODEL, cached_file=fake_cache)
+        return cli._cached_weights_complete(_SIDECAR_GGUF, cached_file=fake_cache)
 
     check("nothing cached", complete() is False)
     have.add((gguf_pack.HUB_REPO, "Qwen3.8-27B-UD-Q3_K_XL.gguf"))
@@ -235,10 +270,15 @@ def test_ensure_model_hub_gguf(monkeypatch, capsys, tmp_path):
     with pytest.raises(SystemExit):
         cli._ensure_model(cli._HF_MODEL, host=fresh)
     err = capsys.readouterr().err
-    check("names the file", "Qwen3.8-27B-UD-Q3_K_XL.gguf" in err, err)
-    check("states the size with the sidecar", "~14 GB" in err, err)
+    check("names the file", "Qwen4-35B-A3B-UD-IQ2_M-00001-of-00002.gguf" in err, err)
+    check("states the size of both splits", "~27 GB" in err, err)
     check("a fresh fetch is not called a resume", "Resuming" not in err, err)
-    check("names the converted copy", "converted copy (~13 GB)" in err, err)
+    check("promises no converted copy", "converted copy" not in err, err)
+    with pytest.raises(SystemExit):
+        cli._ensure_model(_SIDECAR_GGUF, host=fresh)
+    err = capsys.readouterr().err
+    check("a sidecar GGUF states its size with the sidecar", "~14 GB" in err, err)
+    check("and names the converted copy", "converted copy (~13 GB)" in err, err)
 
 
 def test_hub_gguf_preflight_counts_the_converted_copy(monkeypatch, capsys, tmp_path):
@@ -249,7 +289,7 @@ def test_hub_gguf_preflight_counts_the_converted_copy(monkeypatch, capsys, tmp_p
                      free_disk_gb=lambda path: 20.0,          # > 14.4 + 2, < 14.4 + 13.2 + 2
                      stdin_isatty=lambda: True, ask=_Terminal("n").ask)
     with pytest.raises(SystemExit):
-        cli._ensure_model(cli._HF_MODEL, host=tight)
+        cli._ensure_model(_SIDECAR_GGUF, host=tight)
     err = capsys.readouterr().err
     check("refused before asking", "not enough free disk" in err, err)
     check("names both parts", "converted copy in ~/.cache/chad" in err, err)
@@ -290,7 +330,7 @@ def test_ensure_model_disk_preflight(monkeypatch, capsys, tmp_path):
     check("refused before the consent prompt", terminal.asked == [], terminal.asked)
     err = capsys.readouterr().err
     check("names the shortfall", "not enough free disk" in err, err)
-    check("names required space", "~14 GB" in err, err)
+    check("names required space", "~27 GB" in err, err)
     check("points at cache GC", "hf cache" in err, err)
 
 
@@ -814,7 +854,7 @@ def test_guidance_for_a_local_dir_says_it_looks_incomplete(tmp_path):
 def test_guidance_for_a_repo_id_names_the_shipped_resident_size():
     lines = cli.model_load_guidance("owner/name", MemoryError())
     text = "\n".join(lines)
-    assert "~13 GB" in text and "~12 GB" not in text
+    assert "~15 GB" in text and "~13 GB" not in text
     assert _has_cause_and_fix(lines)
 
 

@@ -1,0 +1,850 @@
+"""Loader for llama.cpp GGUF checkpoints of Qwen4-35B-A3B (`qwen4exp`), into mlx-lm's
+`qwen4_exp` model.
+
+The same idea as `gguf_pack` (the Qwen3.8-27B loader): every quantized tensor stays in
+its GGUF blocks and runs through chad's own decoders (`mlx_gguf`), so resident memory
+is the file's size and Unsloth's i-quants keep their quality. What differs is the
+model, which adds four things to the 27B's gated delta net:
+
+* a 256-expert MoE (8 routed + 1 shared expert). The experts load as
+  `GGUFSwitchLinear`: one uint8 `[experts, out, row_bytes]` buffer per projection,
+  decoded only for the experts a batch routes to.
+* hyper-connections (4 residual streams) in place of the layer norms. llama.cpp's
+  converter merges the mix-down and the inject rows into one `hc_*_down_inject`
+  tensor; mlx-lm merges the same two in the same order, so it loads as stored.
+* QSA sparse attention, whose indexer llama.cpp stores as two projections
+  (`indexer.q_proj`, `indexer.k_proj`, in BF16) where mlx-lm has one.
+* the PLE n-gram table: 16 heads of ~10M rows of 128 values (11.5 GB as IQ4_NL), in
+  the file's second split. It is never loaded: `GGUFNGramTable` memory-maps it and
+  copies out the 16 rows a token hashes to, so the table costs page cache, not
+  wired GPU memory.
+
+The converter changes it shares with the 27B, undone the same way (see `gguf_pack`):
+value heads stored tiled rather than grouped (rows of `in_proj_qkv`, `in_proj_z`,
+`in_proj_a`, `in_proj_b`, `A_log`, `dt_bias` and the conv kernel; the input columns
+of `out_proj` through an activation gather), `A_log` stored as `-exp(A_log)`, the
+conv kernel squeezed, and the `1 + w` already folded into every norm except the
+deltanet's gated one, which is mlx-lm's own convention.
+
+The MTP block (the last `blk.N`) is not read yet.
+
+The default file is Unsloth's UD-IQ2_M, fetched from their repo as it is: two splits,
+the model (15.1 GB) and the n-gram table (11.5 GB, the same file for every quant).
+"""
+
+import hashlib
+import json
+import os
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Callable, Optional
+
+from . import gguf_pack
+from .diag import log
+
+if TYPE_CHECKING:  # mlx is imported lazily inside the functions so the module loads on Linux
+    import mlx.core as mx
+    import mlx.nn as nn
+    import numpy as np
+
+_ARCH = "qwen4exp"
+# The per-layer n-gram table, alone in the file's second split.
+_PLE_TABLE = "per_layer_token_embd.weight"
+
+# The tokenizer and chat template: Qwen's `tokenizer-compat/` (tokenizer.json + jinja),
+# which renders the same text as Qwen's reference encoder. The reference tokenizer
+# itself is remote code (tiktoken); the compat one differs only where message content
+# spells a control token, which every Qwen chad has shipped already shares.
+TOKENIZER_DONOR = "Qwen/Qwen4-35B-A3B"
+_DONOR_SUBFOLDER = "tokenizer-compat"
+_TOKENIZER_FILES = ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja")
+# The template's own default (high) is the one chad keeps: None passes no effort.
+REASONING_EFFORT_DEFAULT: Optional[str] = None
+# The levels the template accepts; it raises a TemplateError on any other (the 27B's
+# `medium` included).
+REASONING_EFFORTS = ("off", "low", "high", "xhigh")
+
+# Bump when what `materialize()` writes changes; it is part of the directory's name.
+_SCHEMA = 1
+# The config field that marks a directory `materialize()` built, holding the stamp.
+_CONFIG_FIELD = "chad_gguf_qwen4"
+
+HUB_REPO = "unsloth/Qwen4-35B-A3B-GGUF"
+# The n-gram table split, identical across quants (one sha256 on the hub).
+TABLE_GB = 11.5
+# First-split sizes for the disk preflight and the consent line; another file is
+# sized by the hub.
+_HUB_GB = {"Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf": 11.9,
+           "Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf": 13.0,
+           "Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf": 14.0,
+           "Qwen4-35B-A3B-UD-IQ2_M-00001-of-00002.gguf": 15.1,
+           "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf": 24.7}
+
+
+def hub_file(quant: str = "UD-IQ2_M") -> str:
+    """The hub spec (`owner/repo/path.gguf`) of Unsloth's first split for `quant`."""
+    return f"{HUB_REPO}/{quant}/Qwen4-35B-A3B-{quant}-00001-of-00002.gguf"
+
+
+def is_hub_spec(spec: str) -> bool:
+    """True when `spec` names a GGUF in the Qwen4 repo: the hub functions below then
+    apply instead of `gguf_pack`'s (two splits and a tokenizer, no drafter sidecar)."""
+    hub = gguf_pack.hub_spec(spec)
+    return hub is not None and hub[0] == HUB_REPO
+
+
+def hub_cached(spec: str, cached: Callable[[str, str], Optional[str]]) -> bool:
+    """True when both splits of the hub GGUF `spec` names and the tokenizer files are
+    in the HF cache."""
+    hub = gguf_pack.hub_spec(spec)
+    if hub is None:
+        return False
+    try:
+        table = table_path(hub[1])
+    except ValueError:
+        return False
+    return (cached(hub[0], hub[1]) is not None and cached(hub[0], table) is not None
+            and all(cached(TOKENIZER_DONOR, f"{_DONOR_SUBFOLDER}/{f}") is not None
+                    for f in _TOKENIZER_FILES))
+
+
+def fetch_hub(spec: str) -> str:
+    """Download both splits of the hub GGUF `spec` names and the tokenizer files
+    (resumable, progress on stderr); returns the first split's local path."""
+    from huggingface_hub import hf_hub_download, snapshot_download
+    hub = gguf_pack.hub_spec(spec)
+    if hub is None:
+        raise ValueError(f"{spec!r} is not owner/repo/file.gguf")
+    snapshot_download(TOKENIZER_DONOR,
+                      allow_patterns=[f"{_DONOR_SUBFOLDER}/{f}" for f in _TOKENIZER_FILES])
+    hf_hub_download(hub[0], table_path(hub[1]))
+    return hf_hub_download(*hub)
+
+
+def hub_download_gb(
+        spec: str,
+        ask_hub: Callable[[str, str], Optional[float]] = gguf_pack._hub_file_gb) -> float:
+    """Approximate download for the hub GGUF `spec` names: its first split plus the
+    table. A file outside the size list is sized by the hub (`ask_hub`); when the hub
+    cannot answer, the default file's size stands in for the message."""
+    hub = gguf_pack.hub_spec(spec)
+    known = _HUB_GB.get(os.path.basename(hub[1])) if hub is not None else None
+    if known is None and hub is not None:
+        known = ask_hub(*hub)
+    return (known if known is not None else 15.1) + TABLE_GB
+
+
+def file_size(config: dict) -> int:
+    """Bytes of the first split (the weights that load into memory; the table stays on
+    disk), from the stamp `materialize()` wrote."""
+    return int(config[_CONFIG_FIELD]["size"])
+
+
+def kv_bytes_per_token(text: dict) -> float:
+    """What one context token adds to the cache, from a `text_config`: each attention
+    layer's keys and values (fp16) and the indexer's key, stored twice (raw and
+    pooled)."""
+    n_attn = sum(1 for t in text["layer_types"] if t == "full_attention")
+    attention = int(text["num_key_value_heads"]) * int(text["head_dim"]) * 2
+    indexer = int(text["indexer_kv_heads"]) * int(text["indexer_head_dim"]) * 2
+    return float(n_attn * (attention + indexer) * 2)
+
+
+def is_pack(config: dict) -> bool:
+    """True for a model directory `materialize()` built around a Qwen4 GGUF."""
+    return _CONFIG_FIELD in config
+
+
+def is_qwen4_file(path: str) -> bool:
+    """True when the GGUF at `path` declares this loader's architecture. Reads only
+    the header (gguf-py memory-maps the file)."""
+    import gguf
+    arch = gguf.GGUFReader(path).fields.get("general.architecture")
+    return arch is not None and arch.contents() == _ARCH
+
+
+@dataclass(frozen=True)
+class Geometry:
+    """The header facts the layout transforms and the config need. The linear
+    attention fields carry `gguf_pack.Geometry`'s names, so its value-head
+    permutations apply unchanged."""
+    n_layers: int           # decoder layers, NOT counting the MTP block
+    hidden: int
+    n_heads: int
+    n_kv_heads: int
+    head_dim: int
+    k_heads: int            # linear-attention key heads (ssm.group_count)
+    v_heads: int            # linear-attention value heads (ssm.time_step_rank)
+    k_head_dim: int         # ssm.state_size
+    v_head_dim: int
+    conv_kernel: int
+    layer_types: tuple[str, ...]
+    rope_theta: float
+    rope_sections: tuple[int, ...]
+    rope_dims: int
+    rms_eps: float
+    context: int
+    vocab: int
+    eos: int                # tokenizer EOS (<|im_end|>)
+    experts: int
+    experts_used: int
+    expert_ff: int
+    shared_ff: int
+    hc: int
+    hc_rank: int
+    idx_heads: int
+    idx_head_dim: int
+    idx_budget: int
+    idx_ratio: int
+    ple_layers: tuple[int, ...]     # 0-based
+    ngram: int
+    heads_per_ngram: int
+    ple_conv_kernel: int
+    ple_eos: int            # the token that resets an n-gram (<|endoftext|>)
+    ple_row_dim: int
+    ple_multipliers: tuple[int, ...]
+    ple_offsets: tuple[int, ...]
+    ple_sizes: tuple[int, ...]
+
+
+def _field(reader, key: str):
+    f = reader.fields.get(key)
+    if f is None:
+        raise ValueError(f"GGUF header has no {key!r}")
+    return f.contents()
+
+
+def read_geometry(reader) -> Geometry:
+    arch = _field(reader, "general.architecture")
+    if arch != _ARCH:
+        raise ValueError(f"GGUF architecture {arch!r}; this loader implements {_ARCH!r}")
+
+    def a(key: str):
+        return _field(reader, f"{_ARCH}.{key}")
+
+    nextn = reader.fields.get(f"{_ARCH}.nextn_predict_layers")
+    n_mtp = int(nextn.contents()) if nextn is not None else 0
+    n_layers = int(a("block_count")) - n_mtp
+    v_heads, inner = int(a("ssm.time_step_rank")), int(a("ssm.inner_size"))
+    recurrent = [bool(r) for r in a("attention.recurrent_layers")][:n_layers]
+    ratios = {int(r) for r in a("attention.compress_ratios")} - {0}
+    if len(ratios) != 1:
+        raise ValueError(f"QSA layers must share one compress ratio, got {sorted(ratios)}")
+    embd = next((t for t in reader.tensors if t.name == "token_embd.weight"), None)
+    if embd is None:
+        raise ValueError("GGUF has no token_embd.weight")
+    return Geometry(
+        n_layers=n_layers,
+        hidden=int(a("embedding_length")),
+        n_heads=int(a("attention.head_count")),
+        n_kv_heads=int(a("attention.head_count_kv")),
+        head_dim=int(a("attention.key_length")),
+        k_heads=int(a("ssm.group_count")),
+        v_heads=v_heads,
+        k_head_dim=int(a("ssm.state_size")),
+        v_head_dim=inner // v_heads,
+        conv_kernel=int(a("ssm.conv_kernel")),
+        layer_types=tuple("linear_attention" if r else "full_attention" for r in recurrent),
+        rope_theta=float(a("rope.freq_base")),
+        rope_sections=tuple(int(s) for s in a("rope.dimension_sections")),
+        rope_dims=int(a("rope.dimension_count")),
+        rms_eps=float(a("attention.layer_norm_rms_epsilon")),
+        context=int(a("context_length")),
+        vocab=int(embd.shape[1]),
+        eos=int(_field(reader, "tokenizer.ggml.eos_token_id")),
+        experts=int(a("expert_count")),
+        experts_used=int(a("expert_used_count")),
+        expert_ff=int(a("expert_feed_forward_length")),
+        shared_ff=int(a("expert_shared_feed_forward_length")),
+        hc=int(a("hyper_connection.count")),
+        hc_rank=int(a("hyper_connection.low_rank")),
+        idx_heads=int(a("attention.indexer.head_count")),
+        idx_head_dim=int(a("attention.indexer.key_length")),
+        idx_budget=int(a("attention.indexer.top_k")),
+        idx_ratio=ratios.pop(),
+        ple_layers=tuple(int(x) for x in a("ple.layers")),
+        ngram=int(a("ple.ngram_size")),
+        heads_per_ngram=int(a("ple.heads_per_ngram")),
+        ple_conv_kernel=int(a("ple.conv_kernel")),
+        ple_eos=int(a("ple.eos_token_id")),
+        ple_row_dim=int(a("embedding_length_per_layer_input")),
+        ple_multipliers=tuple(int(x) for x in a("ple.layer_multipliers")),
+        ple_offsets=tuple(int(x) for x in a("ple.head_offsets")),
+        ple_sizes=tuple(int(x) for x in a("ple.head_vocab_sizes")),
+    )
+
+
+def text_config(g: Geometry) -> dict:
+    """The `text_config` mlx-lm's qwen4_exp TextArgs reads, from the header alone."""
+    ple_heads = (g.ngram - 1) * g.heads_per_ngram
+    return {
+        "model_type": "qwen4_moe_text",
+        "hidden_size": g.hidden,
+        "num_hidden_layers": g.n_layers,
+        "num_attention_heads": g.n_heads,
+        "num_key_value_heads": g.n_kv_heads,
+        "head_dim": g.head_dim,
+        "vocab_size": g.vocab,
+        "rms_norm_eps": g.rms_eps,
+        "max_position_embeddings": g.context,
+        "rope_parameters": {
+            "rope_type": "default",
+            "rope_theta": g.rope_theta,
+            "partial_rotary_factor": g.rope_dims / g.head_dim,
+            "mrope_interleaved": True,
+            "mrope_section": [s for s in g.rope_sections if s],
+        },
+        # The n-gram hash resets on the PLE EOS, which mlx-lm reads as the first id.
+        "eos_token_id": [g.ple_eos, g.eos],
+        "num_experts": g.experts,
+        "num_experts_per_tok": g.experts_used,
+        "moe_intermediate_size": g.expert_ff,
+        "shared_expert_intermediate_size": g.shared_ff,
+        "linear_num_key_heads": g.k_heads,
+        "linear_num_value_heads": g.v_heads,
+        "linear_key_head_dim": g.k_head_dim,
+        "linear_value_head_dim": g.v_head_dim,
+        "linear_conv_kernel_dim": g.conv_kernel,
+        "layer_types": list(g.layer_types),
+        "hc_count": g.hc,
+        "hc_lowrank": g.hc_rank,
+        "indexer_n_heads": g.idx_heads,
+        "indexer_kv_heads": 1,
+        "indexer_head_dim": g.idx_head_dim,
+        "indexer_budget": g.idx_budget,
+        "indexer_compress_ratio": g.idx_ratio,
+        "ngram_size": g.ngram,
+        "heads_per_ngram": g.heads_per_ngram,
+        # The first table's size is the first prime above the base; the header's sizes
+        # are checked against mlx-lm's rebuilt ones when the table module is built.
+        "ngram_vocab_size_base": 10_000_000,
+        "ple_embed_dim": ple_heads * g.ple_row_dim,
+        "ple_layer_ids": [i + 1 for i in g.ple_layers],     # mlx-lm counts from 1
+        "ple_conv_kernel_size": g.ple_conv_kernel,
+        "output_gate_type": "sigmoid",
+        "hidden_act": "silu",
+        "tie_word_embeddings": False,
+    }
+
+
+# ---------------------------------------------------------------- placements
+
+@dataclass(frozen=True)
+class Part:
+    """One mlx-lm parameter a GGUF tensor (or a row range of it) fills."""
+    path: str                   # mlx-lm path, without the `.weight` suffix
+    kind: str                   # linear | dense | switch | embedding | vector | conv | a_log | raw
+    row_perm: str = ""          # "qkv" | "v" | "v1" | "" (see gguf_pack.row_order)
+    col_gather: bool = False    # out_proj: permute the activation, not the weight
+    rows: Optional[tuple[str, str]] = None   # (start, stop) row range, by geometry field
+
+
+# Per layer. Merged tensors list one part per row range, in stored order.
+_LAYER: dict[str, tuple[Part, ...]] = {
+    "hc_attn_norm.weight": (Part("attn_hyper_connection.hc_norm", "vector"),),
+    "hc_attn_down_inject.weight": (Part("attn_hyper_connection.input_mix_weight_down", "linear"),),
+    "hc_attn_up.weight": (Part("attn_hyper_connection.input_mix_weight_up", "linear"),),
+    "hc_ffn_norm.weight": (Part("mlp_hyper_connection.hc_norm", "vector"),),
+    "hc_ffn_down_inject.weight": (Part("mlp_hyper_connection.input_mix_weight_down", "linear"),),
+    "hc_ffn_up.weight": (Part("mlp_hyper_connection.input_mix_weight_up", "linear"),),
+    # linear attention (gated delta net): [qkv | z] and [beta | alpha] are merged
+    "attn_qkv_gate.weight": (
+        Part("linear_attn.in_proj_qkv", "linear", row_perm="qkv", rows=("", "conv_dim")),
+        Part("linear_attn.in_proj_z", "linear", row_perm="v", rows=("conv_dim", "")),
+    ),
+    "ssm_beta_alpha.weight": (
+        Part("linear_attn.in_proj_b", "dense", row_perm="v1", rows=("", "v_heads")),
+        Part("linear_attn.in_proj_a", "dense", row_perm="v1", rows=("v_heads", "")),
+    ),
+    "ssm_a": (Part("linear_attn.A_log", "a_log", row_perm="v1"),),
+    "ssm_dt.bias": (Part("linear_attn.dt_bias", "raw", row_perm="v1"),),
+    "ssm_conv1d.weight": (Part("linear_attn.conv1d", "conv", row_perm="qkv"),),
+    "ssm_norm.weight": (Part("linear_attn.norm", "vector"),),
+    "ssm_out.weight": (Part("linear_attn.out_proj", "linear", col_gather=True),),
+    # QSA attention; q_proj holds [q | gate] per head, the order mlx-lm splits
+    "attn_q.weight": (Part("self_attn.q_proj", "linear"),),
+    "attn_k.weight": (Part("self_attn.k_proj", "linear"),),
+    "attn_v.weight": (Part("self_attn.v_proj", "linear"),),
+    "attn_output.weight": (Part("self_attn.o_proj", "linear"),),
+    "attn_q_norm.weight": (Part("self_attn.q_norm", "vector"),),
+    "attn_k_norm.weight": (Part("self_attn.k_norm", "vector"),),
+    "indexer.q_norm.weight": (Part("self_attn.indexer.q_layernorm", "vector"),),
+    "indexer.k_norm.weight": (Part("self_attn.indexer.k_layernorm", "vector"),),
+    # indexer.q_proj and indexer.k_proj: stacked into index_qk_proj by `_convert`
+    # MoE
+    "ffn_gate_inp.weight": (Part("mlp.gate", "dense"),),
+    "ffn_gate_inp_shexp.weight": (Part("mlp.shared_expert_gate", "dense"),),
+    "ffn_gate_shexp.weight": (Part("mlp.shared_expert.gate_proj", "linear"),),
+    "ffn_up_shexp.weight": (Part("mlp.shared_expert.up_proj", "linear"),),
+    "ffn_down_shexp.weight": (Part("mlp.shared_expert.down_proj", "linear"),),
+    "ffn_gate_exps.weight": (Part("mlp.switch_mlp.gate_proj", "switch"),),
+    "ffn_up_exps.weight": (Part("mlp.switch_mlp.up_proj", "switch"),),
+    "ffn_down_exps.weight": (Part("mlp.switch_mlp.down_proj", "switch"),),
+    # PLE (one layer)
+    "ple_key.weight": (Part("ple.key_proj", "linear"),),
+    "ple_value.weight": (Part("ple.value_proj", "linear"),),
+    "ple_norm_key.weight": (Part("ple.norm_key", "vector"),),
+    "ple_norm_query.weight": (Part("ple.norm_query", "vector"),),
+    "ple_norm_conv.weight": (Part("ple.norm_conv", "vector"),),
+    "ple_conv1d.weight": (Part("ple.conv1d", "conv"),),
+}
+
+_INDEXER = ("indexer.q_proj.weight", "indexer.k_proj.weight")
+
+_GLOBAL: dict[str, tuple[Part, ...]] = {
+    "token_embd.weight": (Part("model.embed_tokens", "embedding"),),
+    "output.weight": (Part("lm_head", "linear"),),
+    "output_hc_norm.weight": (Part("model.hyper_connection_mixer.hc_norm", "vector"),),
+    "output_hc_down.weight": (Part("model.hyper_connection_mixer.input_mix_weight_down", "linear"),),
+    "output_hc_up.weight": (Part("model.hyper_connection_mixer.input_mix_weight_up", "linear"),),
+}
+
+
+def place(name: str, g: Geometry) -> Optional[tuple[Part, ...]]:
+    """The parts GGUF tensor `name` fills, () for one `_convert` handles itself (the
+    indexer pair, the n-gram table), None for the MTP block's tensors. Raises on a
+    name this loader does not know: a dropped tensor would leave a randomly
+    initialized module in the model."""
+    if name in _GLOBAL:
+        return _GLOBAL[name]
+    if name == _PLE_TABLE:
+        return ()
+    parts = name.split(".", 2)
+    if len(parts) == 3 and parts[0] == "blk" and parts[1].isdigit():
+        layer = int(parts[1])
+        if layer >= g.n_layers:
+            return None
+        if parts[2] in _INDEXER:
+            return ()
+        roles = _LAYER.get(parts[2])
+        if roles is not None:
+            pre = f"model.layers.{layer}."
+            return tuple(Part(pre + r.path, r.kind, r.row_perm, r.col_gather, r.rows)
+                         for r in roles)
+    raise ValueError(f"unmapped GGUF tensor {name!r}")
+
+
+def _row_bound(field: str, g: Geometry, n: int) -> int:
+    """Where a merged tensor splits: `""` is its end (`n`)."""
+    if field == "":
+        return n
+    if field == "conv_dim":
+        return 2 * g.k_heads * g.k_head_dim + g.v_heads * g.v_head_dim
+    if field == "v_heads":
+        return g.v_heads
+    raise ValueError(f"unknown row bound {field!r}")
+
+
+def _bf16_rows(t) -> "np.ndarray":
+    """A BF16 GGUF tensor as float32 `[rows, cols]`. gguf-py hands BF16 back as raw
+    bytes (twice the element count), which read as floats would be garbage."""
+    import numpy as np
+    u16 = np.frombuffer(np.ascontiguousarray(t.data).tobytes(), dtype=np.uint16)
+    f32 = (u16.astype(np.uint32) << 16).view(np.float32)
+    return f32.reshape(int(t.shape[1]), int(t.shape[0]))
+
+
+# ---------------------------------------------------------------- modules
+
+_CLASSES: Optional[tuple[type, type]] = None
+# The most expert picks one call multiplies straight from the GGUF blocks: one token's
+# top-k (8) with room for a model that routes wider. More picks expand the routed
+# experts instead (the block kernel multiplies every input by every picked row, so
+# its work grows with the square of the picks).
+_BLOCK_PICKS = 16
+
+
+def _dense_experts() -> bool:
+    """CHAD_QWEN4_DENSE_EXPERTS=1 sends every expert call down the expand-and-gather
+    path: the switch to pull if the block path is suspected on a new machine."""
+    from . import config
+    return config.flag("CHAD_QWEN4_DENSE_EXPERTS")
+
+
+def _module_classes() -> tuple[type, type]:
+    """(GGUFSwitchLinear, GGUFNGramTable), built on first use so mlx loads lazily."""
+    global _CLASSES
+    if _CLASSES is not None:
+        return _CLASSES
+    import mlx.core as mx
+    import mlx.nn as nn
+    import numpy as np
+    from mlx_lm.models.qwen4_exp.layers import NGramEmbedding
+
+    from . import mlx_gguf
+
+    class GGUFSwitchLinear(nn.Module):
+        """The experts of one MoE projection in their GGUF blocks: `weight` is uint8
+        `[experts, out, row_bytes]`. Stands in for mlx-lm's `SwitchLinear`.
+
+        Two paths, the same numbers:
+
+        * decode (a handful of picks, `_BLOCK_PICKS`): the picked experts' blocks are
+          gathered on the device and multiplied as they are by `mlx_gguf.matmul`, the
+          kernel every `GGUFLinear` already runs on. Nothing is expanded and nothing
+          is read back, so the step stays one lazy graph.
+        * prefill (many picks): the experts the batch routes to are expanded once
+          and run through mlx's `gather_mm`. That needs the set of routed experts on
+          the host; the three projections of a layer share one routing, so it is
+          read back once per layer (`_routed`)."""
+
+        # One layer's routing, shared by its three projections:
+        # (indices, used, local, the routing on the host).
+        _route: Optional[tuple] = None
+
+        def __init__(self, weight, qtype: int, in_dims: int):
+            super().__init__()
+            self.weight = weight
+            self.qtype, self.in_dims = qtype, in_dims
+            self.n_experts, self.out_dims = int(weight.shape[0]), int(weight.shape[1])
+
+        def _blocks(self, x, indices):
+            picks = indices.size
+            rb = self.weight.shape[2]
+            w = self.weight[indices.reshape(-1)].reshape(picks * self.out_dims, rb)
+            x = x.squeeze(-2)
+            if x.size == self.in_dims:
+                # One input for every pick (gate and up of a single token).
+                out = mlx_gguf.matmul(x.reshape(1, self.in_dims), w, self.qtype, self.in_dims)
+            else:
+                # One input per pick (down). The kernel multiplies every input by
+                # every row; pick p's own rows are block p of row p.
+                x = mx.broadcast_to(x, (*indices.shape, self.in_dims))
+                full = mlx_gguf.matmul(x.reshape(picks, self.in_dims), w, self.qtype,
+                                       self.in_dims)
+                own = mx.arange(picks)
+                out = full.reshape(picks, picks, self.out_dims)[own, own]
+            return out.reshape(*indices.shape, 1, self.out_dims)
+
+        @classmethod
+        def _routed(cls, indices, n_experts: int):
+            """(used, local, host): the sorted experts `indices` routes to, `indices`
+            renumbered into them, and `indices` as read back. Cached on the indices
+            array: mlx-lm's SwitchGLU hands the same one to up, gate and down."""
+            route = cls._route
+            if route is not None and route[0] is indices:
+                return route[1:]
+            host = np.asarray(indices)
+            used = np.unique(host)
+            # `used` is sorted, so the remap keeps a sorted routing sorted.
+            remap = np.zeros(n_experts, dtype=np.uint32)
+            remap[used] = np.arange(len(used), dtype=np.uint32)
+            local = mx.array(remap)[indices]
+            GGUFSwitchLinear._route = (indices, used, local, host)
+            return used, local, host
+
+        def __call__(self, x, indices, sorted_indices=False):
+            if indices.size <= _BLOCK_PICKS and not _dense_experts():
+                return self._blocks(x, indices)
+            used, local, host = self._routed(indices, self.n_experts)
+            rb = self.weight.shape[2]
+            w = self.weight[mx.array(used.astype(np.uint32))].reshape(-1, rb)
+            dense = mlx_gguf.dequantize(w, self.qtype, self.in_dims, x.dtype)
+            dense = dense.reshape(len(used), self.out_dims, self.in_dims)
+            if mlx_gguf._on_metal():
+                return mx.gather_mm(x, dense.swapaxes(-1, -2), rhs_indices=local,
+                                    sorted_indices=sorted_indices)
+            # Without Metal: mlx's CPU gather_mm is float32 only and runs one small
+            # product per pick on one thread. A sorted routing is one run of rows per
+            # expert, so each expert gets a single threaded product instead.
+            x32, d32 = x.astype(mx.float32), dense.astype(mx.float32)
+            if sorted_indices and host.ndim == 1 and x.shape[0] == host.shape[0]:
+                ends = np.searchsorted(host, used, side="right").tolist()
+                starts = [0] + ends[:-1]
+                out = mx.concatenate([x32[a:b] @ d32[j].T
+                                      for j, (a, b) in enumerate(zip(starts, ends))], axis=0)
+            else:
+                out = mx.gather_mm(x32, d32.swapaxes(-1, -2), rhs_indices=local,
+                                   sorted_indices=sorted_indices)
+            return out.astype(x.dtype)
+
+    class GGUFNGramTable(NGramEmbedding):
+        """mlx-lm's n-gram embedding over the GGUF table, memory-mapped.
+
+        The hash is mlx-lm's (its `_ngram_tokens` and constants, checked against the
+        header's). Where mlx-lm keeps one `nn.Embedding` per head, this gathers the
+        hashed rows' raw blocks from the memory map on the host and decodes only
+        those: 16 rows of 128 values per token, from a table that never enters
+        wired memory."""
+
+        def __init__(self, args, *, ple_layer_index: int, table: "np.ndarray",
+                     qtype: int, g: Geometry, dtype):
+            # Not NGramEmbedding.__init__: it would build 16 tables of ~10M rows.
+            nn.Module.__init__(self)
+            self.ngram_size = args.ngram_size
+            self.heads_per_ngram = args.heads_per_ngram
+            self.ngram_heads = (self.ngram_size - 1) * self.heads_per_ngram
+            self.eos_token_id = g.ple_eos
+            self.head_vocab_sizes = list(g.ple_sizes)
+            self._mults = mx.array(list(g.ple_multipliers), dtype=mx.int64)
+            self._sizes = mx.array(list(g.ple_sizes), dtype=mx.int64)
+            self._offsets = mx.array(list(g.ple_offsets), dtype=mx.int64)
+            self._table, self._qtype, self._row_dim = table, qtype, g.ple_row_dim
+            self._dtype = dtype
+
+        def __call__(self, ids, cache=None):
+            n, eos = self.ngram_size, self.eos_token_id
+            if cache is not None and cache[3] is not None:
+                prev = cache[3] ^ eos
+            else:
+                prev = mx.full((ids.shape[0], n - 1), eos, ids.dtype)
+            history = mx.concatenate([prev, ids], axis=1)
+            if cache is not None:
+                from mlx_lm.models.qwen4_exp.layers import _keep_last
+                cache[3] = _keep_last(history, n=n - 1, lengths=cache.lengths) ^ eos
+            tokens = self._ngram_tokens(history.astype(mx.int64))
+            mixed = tokens[0] * self._mults[0]
+            rows = []
+            for s in range(1, n):
+                mixed = mx.bitwise_xor(mixed, tokens[s] * self._mults[s])
+                lo = (s - 1) * self.heads_per_ngram
+                hi = lo + self.heads_per_ngram
+                rows.append(mixed[..., None] % self._sizes[lo:hi] + self._offsets[lo:hi])
+            rows = mx.concatenate(rows, axis=-1)                    # [B, S, heads]
+            flat = np.asarray(rows).reshape(-1)
+            raw = mx.array(np.ascontiguousarray(self._table[flat]))
+            emb = mlx_gguf.dequantize(raw, self._qtype, self._row_dim, self._dtype)
+            return emb.reshape(*rows.shape[:-1], self.ngram_heads * self._row_dim)
+
+    _CLASSES = (GGUFSwitchLinear, GGUFNGramTable)
+    return _CLASSES
+
+
+# ---------------------------------------------------------------- load
+
+def table_path(gguf_path: str) -> str:
+    """The split holding the n-gram table: `-00002-of-00002` beside `-00001-of-`."""
+    import re
+    m = re.match(r"(.*)-00001-of-(\d{5})\.gguf$", gguf_path)
+    if m is None:
+        raise ValueError(f"{gguf_path}: expected the first file of a split GGUF "
+                         "(…-00001-of-00002.gguf); its table is in the second")
+    return f"{m[1]}-{int(m[2]):05d}-of-{m[2]}.gguf"
+
+
+def _stamp(path: str) -> dict:
+    # A symlink (the table shared between quants) is stamped as its target.
+    st = os.stat(path)
+    return {"file": os.path.abspath(path), "size": st.st_size, "mtime_ns": st.st_mtime_ns}
+
+
+def materialize(gguf_path: str, cache_root: Optional[str] = None,
+                donor_dir: Optional[str] = None) -> str:
+    """Build (once) the model directory the engine loads a Qwen4 GGUF through; return
+    it. The same contract as `gguf_pack.materialize` (no weights; a config naming the
+    files, the donor's tokenizer files; a name that hashes both files' stamps, so a
+    replaced file never inherits warm-prefix checkpoints), for the first split and the
+    n-gram table beside it."""
+    import gguf
+
+    gguf_path = os.path.abspath(gguf_path)
+    table = table_path(gguf_path)
+    stamp = {**_stamp(gguf_path), "table": _stamp(table), "schema": _SCHEMA}
+    digest = hashlib.sha256(json.dumps(stamp, sort_keys=True).encode()).hexdigest()[:12]
+    root = cache_root or os.path.join(os.path.expanduser("~/.cache/chad"), "gguf")
+    stem = os.path.splitext(os.path.basename(gguf_path))[0]
+    out = os.path.join(root, f"{stem}-{digest}")
+    cfg_path = os.path.join(out, "config.json")
+    if os.path.isfile(cfg_path):
+        return out
+    if donor_dir is None:
+        from huggingface_hub import snapshot_download
+        donor_dir = os.path.join(
+            snapshot_download(TOKENIZER_DONOR,
+                              allow_patterns=[f"{_DONOR_SUBFOLDER}/{f}" for f in _TOKENIZER_FILES]),
+            _DONOR_SUBFOLDER)
+    if not os.path.isfile(os.path.join(donor_dir, "tokenizer.json")):
+        raise ValueError(f"tokenizer donor {donor_dir} has no tokenizer.json")
+    g = read_geometry(gguf.GGUFReader(gguf_path))
+    os.makedirs(out, exist_ok=True)
+    for name in _TOKENIZER_FILES:
+        src = os.path.join(donor_dir, name)
+        if os.path.isfile(src):
+            gguf_pack._place(src, os.path.join(out, name))
+    from importlib.metadata import version
+    config = {
+        "model_type": "qwen4_moe",
+        "architectures": ["Qwen4MoeForConditionalGeneration"],
+        "transformers_version": version("transformers"),
+        "tie_word_embeddings": False,
+        # Generation stops on <|im_end|> and <|endoftext|>.
+        "eos_token_id": [g.eos, g.ple_eos],
+        "text_config": text_config(g),
+        _CONFIG_FIELD: stamp,
+    }
+    tmp = f"{cfg_path}.{os.getpid()}.tmp"
+    with open(tmp, "w") as f:
+        json.dump(config, f, indent=1)
+    os.replace(tmp, cfg_path)
+    log.info("Qwen4 GGUF model directory built at %s for %s", out, gguf_path)
+    return out
+
+
+def load_dir(model_path: str, config: Optional[dict] = None) -> "nn.Module":
+    """The model for a directory `materialize()` built: the engine's entry point."""
+    if config is None:
+        with open(os.path.join(model_path, "config.json")) as f:
+            config = json.load(f)
+    if not is_pack(config):
+        raise ValueError(f"{model_path} is not a Qwen4 GGUF model directory")
+    return load(config[_CONFIG_FIELD]["file"], config[_CONFIG_FIELD]["table"]["file"])
+
+
+def load(gguf_path: str, table: Optional[str] = None,
+         dtype: "Optional[mx.Dtype]" = None) -> "nn.Module":
+    """mlx-lm's qwen4_exp model around a Qwen4 GGUF (first split) and its n-gram
+    table (`table`, default: the second split beside it)."""
+    import gguf
+    import mlx.core as mx
+    import mlx.nn as nn
+    import numpy as np
+    from mlx.utils import tree_flatten
+    from mlx_lm.models import qwen4_exp
+
+    from . import mlx_gguf
+
+    dtype = dtype or mx.bfloat16
+    reader = gguf.GGUFReader(gguf_path)
+    g = read_geometry(reader)
+    args = qwen4_exp.ModelArgs(model_type="qwen4_moe", text_config=text_config(g))
+    model = qwen4_exp.Model(args)
+    GGUFSwitchLinear, GGUFNGramTable = _module_classes()
+    GGUFLinear, GGUFEmbedding = gguf_pack._module_classes()
+
+    # The n-gram table replaces mlx-lm's module before anything evaluates its
+    # (lazily initialized) 16 tables.
+    treader = gguf.GGUFReader(table or table_path(gguf_path))
+    tt = next((t for t in treader.tensors if t.name == _PLE_TABLE), None)
+    if tt is None:
+        raise ValueError(f"{treader.data.filename}: no {_PLE_TABLE}")
+    tq = int(tt.tensor_type)
+    if tq not in mlx_gguf.FORMATS:
+        raise ValueError(f"n-gram table format {tt.tensor_type.name} is not supported")
+    tdata = np.asarray(tt.data).reshape(int(tt.shape[1]), -1)
+    for i in g.ple_layers:
+        ple = model.model.layers[i].ple
+        rebuilt = ple.ple_embedding.head_vocab_sizes
+        if list(rebuilt) != list(g.ple_sizes):
+            raise ValueError(f"n-gram table sizes {g.ple_sizes} differ from mlx-lm's "
+                             f"{rebuilt}: check ngram_vocab_size_base")
+        ple.ple_embedding = GGUFNGramTable(
+            args.text, ple_layer_index=g.ple_layers.index(i), table=tdata, qtype=tq, g=g,
+            dtype=dtype)
+
+    want = set(dict(tree_flatten(model.parameters())))
+    got: set[str] = set()
+    formats: dict[str, int] = {}
+    indexer: dict[int, dict[str, "np.ndarray"]] = {}
+
+    def assign(path: str, value) -> None:
+        gguf_pack._assign(model, path, value)
+
+    for t in reader.tensors:
+        parts = place(t.name, g)
+        if parts is None:
+            continue
+        if not parts:
+            if t.name.endswith(_INDEXER):
+                layer = int(t.name.split(".")[1])
+                indexer.setdefault(layer, {})[t.name.rsplit(".", 2)[1]] = _bf16_rows(t) \
+                    if t.tensor_type == gguf.GGMLQuantizationType.BF16 \
+                    else np.asarray(t.data, dtype=np.float32)
+            continue
+        qtype = int(t.tensor_type)
+        is_bf16 = t.tensor_type == gguf.GGMLQuantizationType.BF16
+        quantized = not is_bf16 and t.tensor_type not in (
+            gguf.GGMLQuantizationType.F32, gguf.GGMLQuantizationType.F16)
+        if quantized and qtype not in mlx_gguf.FORMATS:
+            raise ValueError(f"{t.name}: unsupported GGUF format {t.tensor_type.name}")
+        raw = _bf16_rows(t) if is_bf16 else np.asarray(t.data)
+        for p in parts:
+            if p.kind == "switch":
+                n_exp, out_dims, in_dims = (int(t.shape[2]), int(t.shape[1]), int(t.shape[0]))
+                w = mx.array(raw.reshape(n_exp, out_dims, -1))
+                assign(p.path, GGUFSwitchLinear(w, qtype, in_dims))
+                got.add(p.path + ".weight")
+                formats[t.tensor_type.name] = formats.get(t.tensor_type.name, 0) + 1
+                mx.eval(w)
+                continue
+            r = raw
+            if p.rows is not None:
+                r = r[_row_bound(p.rows[0], g, 0) if p.rows[0] else 0:
+                      _row_bound(p.rows[1], g, r.shape[0])]
+            perm = gguf_pack.row_order(
+                gguf_pack.Placement(p.path, p.kind, p.row_perm), g, r.shape[0])
+            if perm is not None:
+                r = r[perm]
+            in_dims = int(t.shape[0])
+            kind = p.kind
+            if kind == "linear" and not quantized:
+                # A few projections ship unquantized (the PLE key and value, BF16).
+                if p.col_gather:
+                    raise ValueError(f"{t.name}: float projection with an input gather")
+                kind = "dense"
+            if kind == "linear" or kind == "embedding":
+                if not quantized:
+                    raise ValueError(f"{t.name}: float {kind} {t.tensor_type.name}")
+                w = mx.array(np.ascontiguousarray(r))
+                if kind == "embedding":
+                    assign(p.path, GGUFEmbedding(w, qtype, in_dims, dtype))
+                else:
+                    gather = (mx.array(gguf_pack.out_proj_gather(g).astype(np.uint32))
+                              if p.col_gather else None)
+                    assign(p.path, GGUFLinear(w, qtype, in_dims, gather))
+                formats[t.tensor_type.name] = formats.get(t.tensor_type.name, 0) + 1
+                got.add(p.path + ".weight")
+                mx.eval(w)
+                continue
+            if kind == "dense":
+                rows = r.reshape(-1, in_dims) if not quantized else r
+                if quantized:
+                    dense = mlx_gguf.dequantize(mx.array(np.ascontiguousarray(rows)),
+                                                qtype, in_dims, mx.float32)
+                else:
+                    dense = mx.array(rows.astype(np.float32))
+                # The router stays float32 (mlx-lm routes in float32); gates go bf16.
+                keep32 = p.path.endswith("mlp.gate")
+                lin = nn.Linear(in_dims, dense.shape[0], bias=False)
+                lin.weight = dense if keep32 else dense.astype(dtype)
+                assign(p.path, lin)
+                got.add(p.path + ".weight")
+                continue
+            if quantized:
+                raise ValueError(f"{t.name}: quantized {p.kind} tensor")
+            v = r.astype(np.float32)
+            if p.kind == "a_log":
+                assign(p.path, mx.array(np.log(-v)))
+                got.add(p.path)
+            elif p.kind == "raw":
+                assign(p.path, mx.array(v).astype(dtype))
+                got.add(p.path)
+            elif p.kind == "conv":
+                # [channels, taps] (the PLE kernel also carries a unit axis) to mlx's
+                # depthwise (C, K, 1).
+                v = v.reshape(v.shape[0], -1)
+                assign(p.path + ".weight", mx.array(v[:, :, None]).astype(dtype))
+                got.add(p.path + ".weight")
+            else:
+                assign(p.path + ".weight", mx.array(v.reshape(-1)).astype(dtype))
+                got.add(p.path + ".weight")
+
+    for layer, pair in indexer.items():
+        if set(pair) != {"q_proj", "k_proj"}:
+            raise ValueError(f"blk.{layer}: indexer projections {sorted(pair)}")
+        qk = np.concatenate([pair["q_proj"], pair["k_proj"]], axis=0)
+        path = f"model.layers.{layer}.self_attn.indexer.index_qk_proj"
+        lin = nn.Linear(qk.shape[1], qk.shape[0], bias=False)
+        lin.weight = mx.array(qk).astype(dtype)
+        assign(path, lin)
+        got.add(path + ".weight")
+
+    # The n-gram tables were never parameters to fill.
+    want = {k for k in want if ".ple.ple_embedding." not in k}
+    missing = want - got
+    if missing:
+        raise ValueError(f"GGUF left {len(missing)} parameter(s) unset, e.g. "
+                         f"{sorted(missing)[:3]}")
+    model.eval()
+    mx.eval(model.parameters())
+    log.info("Qwen4 GGUF loaded: %s, %d layers, formats %s", gguf_path, g.n_layers,
+             ", ".join(f"{k}x{v}" for k, v in sorted(formats.items())))
+    return model
