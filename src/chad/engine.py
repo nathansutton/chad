@@ -186,9 +186,11 @@ def peek_kv_footprint(model_id: str) -> tuple:
         tc = cfg.get("text_config", cfg)
         from . import gguf_qwen4
         if gguf_qwen4.is_pack(cfg):
-            # fp16 attention and indexer rows (no quantized cache for this graph); the
+            # Mirror _resolve_kv_bits: 8-bit unless CHAD_KV_BITS says otherwise. The
             # first split is what loads, the table stays on disk.
-            return gguf_qwen4.kv_bytes_per_token(tc), gguf_qwen4.file_size(cfg), 0
+            env_bits = config.env_int("CHAD_KV_BITS", -1)
+            bits = env_bits if env_bits >= 0 else 8
+            return gguf_qwen4.kv_bytes_per_token(tc, bits), gguf_qwen4.file_size(cfg), bits
         n_layers = int(tc.get("num_hidden_layers") or 0)
         types = tc.get("layer_types") or []
         if types:
@@ -432,11 +434,12 @@ class _KeyedSampler:
 
 def _is_attention_cache(c) -> bool:
     """True for a cache layer that grows a row per token and trims by offset: a plain
-    or quantized KVCache, or Qwen4's pair of KVCaches."""
-    if isinstance(c, (cache_utils.KVCache, cache_utils.QuantizedKVCache)):
+    or quantized KVCache, or Qwen4's pair (keys and values, plain or quantized, then
+    the indexer's keys)."""
+    kinds = (cache_utils.KVCache, cache_utils.QuantizedKVCache)
+    if isinstance(c, kinds):
         return True
-    return (isinstance(c, cache_utils.CacheList)
-            and all(type(m) is cache_utils.KVCache for m in c.caches))
+    return isinstance(c, cache_utils.CacheList) and all(type(m) in kinds for m in c.caches)
 
 
 @dataclass
@@ -811,10 +814,15 @@ class Engine:
         setups stay fp16: that path was never validated against a quantized
         cache."""
         if self._qwen4:
-            if self.kv_bits:
-                log.warning("KV cache: kv_bits=%s ignored; Qwen4's attention cache "
-                            "stays fp16 (no quantized kernel for it yet)", self.kv_bits)
-            self.kv_bits = None
+            # No kernel to cover: Qwen4's attention gathers the rows its indexer
+            # picked and dequantizes those (gguf_qwen4._attention_class), so the
+            # quantized cache costs a step the same few thousand rows at any context.
+            if self.kv_bits is None:
+                self.kv_bits = 8
+                log.info("KV cache: attention keys and values quantized 8-bit group-64 "
+                         "by default; CHAD_KV_BITS=0 restores fp16")
+            elif not self.kv_bits:
+                self.kv_bits = None
             return
         from . import mlx_qsdpa
         gqa = self._n_attn_heads // self._n_kv_heads if self._n_kv_heads else 0
@@ -972,9 +980,14 @@ class Engine:
             # mutates rows below the write point). Prefill over it runs
             # dequant + fused fp16 sdpa, decode the fused quantized kernel —
             # both installed by mlx_qsdpa at load().
+            def quantized():
+                return cache_utils.QuantizedKVCache(group_size=64, bits=self.kv_bits)
+            # A Qwen4 pair quantizes its keys and values; the indexer's keys (a
+            # quarter of the bytes, scored in full every step) stay fp16.
             self._cache = [
-                cache_utils.QuantizedKVCache(group_size=64, bits=self.kv_bits)
-                if type(c) is cache_utils.KVCache else c
+                quantized() if type(c) is cache_utils.KVCache
+                else cache_utils.CacheList(quantized(), *c.caches[1:])
+                if isinstance(c, cache_utils.CacheList) else c
                 for c in self._cache
             ]
         self._cached_ids = []
@@ -1599,7 +1612,7 @@ class Engine:
         Without it the transient is flat (~1.35 GB from 16k to 41k context, against
         3.3 GB at 41k with it). A caught OOM there rebuilds the cache instead
         (`_replay_after_oom`)."""
-        if any(type(c) is cache_utils.QuantizedKVCache for c in self._cache):
+        if any(type(c) is cache_utils.QuantizedKVCache for c in self._attention_leaves()):
             return None
         snap = []
         # A CacheList's own attributes are just its members: snapshot those, whose
@@ -1672,7 +1685,7 @@ class Engine:
         False while a quantized layer has no buffers yet (a cold cache before its
         first chunk), so the caller asks again once it has."""
         sized = True
-        for c in self._cache or []:
+        for c in self._attention_leaves():
             if type(c) is not cache_utils.QuantizedKVCache:
                 continue
             if c.keys is None:

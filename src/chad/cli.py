@@ -633,7 +633,12 @@ def _ensure_model(model_id, *, host: Host = HOST):
     # same blocks again, so later starts skip the conversion): the file's size once
     # more. A Qwen4 GGUF loads from the file as it is.
     qwen4 = gguf_qwen4.is_hub_spec(model_id)
-    repack_gb = need_gb - gguf_pack.SIDECAR_GB if hub is not None and not qwen4 else 0.0
+    # The converted copy is the model again, less what is read in place (the 27B's
+    # drafter and tokenizer sidecar; Qwen4's n-gram table).
+    if qwen4:
+        repack_gb = need_gb - gguf_qwen4.TABLE_GB
+    else:
+        repack_gb = need_gb - gguf_pack.SIDECAR_GB if hub is not None else 0.0
     hf_home = os.environ.get("HF_HOME", "~/.cache/huggingface")
     free_gb = host.free_disk_gb(hf_home)
     # need + 2 GB headroom: the HF cache writes temp blobs beside the final files.

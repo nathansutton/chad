@@ -273,7 +273,8 @@ def test_ensure_model_hub_gguf(monkeypatch, capsys, tmp_path):
     check("names the file", "Qwen4-35B-A3B-UD-IQ2_M-00001-of-00002.gguf" in err, err)
     check("states the size of both splits", "~27 GB" in err, err)
     check("a fresh fetch is not called a resume", "Resuming" not in err, err)
-    check("promises no converted copy", "converted copy" not in err, err)
+    check("names the converted copy, the first split again",
+          "converted copy (~15 GB)" in err, err)
     with pytest.raises(SystemExit):
         cli._ensure_model(_SIDECAR_GGUF, host=fresh)
     err = capsys.readouterr().err
@@ -293,6 +294,15 @@ def test_hub_gguf_preflight_counts_the_converted_copy(monkeypatch, capsys, tmp_p
     err = capsys.readouterr().err
     check("refused before asking", "not enough free disk" in err, err)
     check("names both parts", "converted copy in ~/.cache/chad" in err, err)
+    roomy_for_the_files_only = cli.Host(
+        cached_file=lambda repo, filename: None,
+        free_disk_gb=lambda path: 35.0,                       # > 26.6 + 2, < 26.6 + 15.1 + 2
+        stdin_isatty=lambda: True, ask=_Terminal("n").ask)
+    with pytest.raises(SystemExit):
+        cli._ensure_model(cli._HF_MODEL, host=roomy_for_the_files_only)
+    err = capsys.readouterr().err
+    check("the shipped model counts its copy too", "not enough free disk" in err
+          and "~15 GB converted copy in ~/.cache/chad" in err, err)
 
 
 def test_free_disk_gb():

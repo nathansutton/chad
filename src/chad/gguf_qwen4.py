@@ -36,7 +36,7 @@ import hashlib
 import json
 import os
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Callable, Optional
+from typing import TYPE_CHECKING, Callable, Optional, cast
 
 from . import gguf_pack
 from .diag import log
@@ -139,14 +139,16 @@ def file_size(config: dict) -> int:
     return int(config[_CONFIG_FIELD]["size"])
 
 
-def kv_bytes_per_token(text: dict) -> float:
+def kv_bytes_per_token(text: dict, bits: int = 0) -> float:
     """What one context token adds to the cache, from a `text_config`: each attention
-    layer's keys and values (fp16) and the indexer's key, stored twice (raw and
-    pooled)."""
+    layer's keys and values, and the indexer's key, stored twice (raw and pooled) in
+    fp16. `bits` is the width of the keys and values: 0 for fp16, else that many bits
+    a value plus an fp16 scale and bias per group of 64."""
     n_attn = sum(1 for t in text["layer_types"] if t == "full_attention")
-    attention = int(text["num_key_value_heads"]) * int(text["head_dim"]) * 2
+    values = int(text["num_key_value_heads"]) * int(text["head_dim"]) * 2
     indexer = int(text["indexer_kv_heads"]) * int(text["indexer_head_dim"]) * 2
-    return float(n_attn * (attention + indexer) * 2)
+    attention = values * (bits / 8 + 4 / 64) if bits else values * 2
+    return float(n_attn * (attention + indexer * 2))
 
 
 def is_pack(config: dict) -> bool:
@@ -611,6 +613,119 @@ def _module_classes() -> tuple[type, type]:
 
 # ---------------------------------------------------------------- load
 
+# Queries a step may carry and still gather its picked rows from the quantized cache
+# (decode, a drafted span's verify); a longer chunk dequantizes the layer once instead.
+_Q8_GATHER_QUERIES = 16
+
+
+def _attention_class() -> type:
+    """mlx-lm's Qwen4 attention, able to read an 8-bit attention cache.
+
+    mlx-lm sends a quantized cache down its dense masked path: every step scores
+    every cached row, which is what sparse attention exists to avoid. Here a step
+    gathers only the rows the indexer picked, still packed, and dequantizes those
+    (at most budget + ratio rows per query); a prefill chunk dequantizes the layer's
+    cache once, as a transient, and runs mlx-lm's own sparse path on it. Every query
+    reads the dequantized rows, its own chunk's included, so what a token sees does
+    not depend on how the prompt was chunked and a rewind + re-feed repeats it.
+
+    With an fp16 cache this is mlx-lm's `Attention.__call__` untouched."""
+    import mlx.core as mx
+    from mlx_lm.models.qwen4_exp import layers as q4
+
+    class QuantizedCacheAttention(q4.Attention):
+        def __call__(self, x, mask=None, cache=None):
+            kv = cache[0] if cache is not None else None
+            if kv is None or not _is_quantized_cache(kv):
+                return super().__call__(x, mask=mask, cache=cache)
+            idx_cache = cache[1]
+            B, S, _ = x.shape
+            offset = kv.offset
+            q, gate = mx.split(self.q_proj(x).reshape(B, S, self.n_heads, -1), 2, axis=-1)
+            gate = gate.reshape(B, S, -1)
+            q = self.q_norm(q).transpose(0, 2, 1, 3)
+            k = self.k_norm(self.k_proj(x).reshape(B, S, self.n_kv_heads, -1)).transpose(
+                0, 2, 1, 3)
+            v = self.v_proj(x).reshape(B, S, self.n_kv_heads, -1).transpose(0, 2, 1, 3)
+            q, k = self.rope(q, offset=offset), self.rope(k, offset=offset)
+            kq, vq = kv.update_and_fetch(k, v)
+            selection = self.indexer(x, idx_cache)
+
+            def floats(packed):
+                return mx.dequantize(*packed, group_size=kv.group_size, bits=kv.bits)
+
+            if selection is None:
+                # Nothing reads the indexer cache: keep its graph from growing.
+                kv.keys = (mx.depends(kv.keys[0], (idx_cache.keys, idx_cache.values)),
+                           *kv.keys[1:])
+                out = mx.fast.scaled_dot_product_attention(
+                    q, floats(kq), floats(vq), scale=self.scale, mask=mask)
+            elif S <= _Q8_GATHER_QUERIES:
+                out = self._gathered(q, kv, *selection)
+            else:
+                tok, valid = selection
+                keys, values = floats(kq), floats(vq)
+                kv_len = keys.shape[2]
+                if (self.sparse_attention and B == 1
+                        and kv_len >= self._min_context(q, keys, values)):
+                    out = self._sparse_attention(q, keys, values, tok, valid)
+                else:
+                    out = mx.fast.scaled_dot_product_attention(
+                        q, keys, values, scale=self.scale,
+                        mask=q4._key_mask(tok, valid, kv_len))
+            out = out.transpose(0, 2, 1, 3).reshape(B, S, -1)
+            return self.o_proj(out * mx.sigmoid(gate))
+
+        def _gathered(self, q, kv, tok, valid):
+            """Attention of each query over its picked rows, gathered packed from the
+            cache buffers and dequantized: `tok`/`valid` are `[B, S, picks]`."""
+            B, H, S, D = q.shape
+            G = H // self.n_kv_heads
+            T = kv.keys[0].shape[2]
+            # (b, g, t) is row (b * kv_heads + g) * T + t of a flat [B*kv_heads*T, …].
+            first = mx.arange(0, B * self.n_kv_heads * T, T).reshape(B, -1, 1, 1)
+            rows = first + tok[:, None]                       # [B, kv_heads, S, picks]
+
+            def picked(packed):
+                parts = [mx.take(a.reshape(-1, a.shape[-1]), rows, axis=0) for a in packed]
+                return mx.dequantize(*parts, group_size=kv.group_size, bits=kv.bits)
+
+            # One SDPA batch entry per (kv head, query), its G query heads as rows.
+            lead = B * self.n_kv_heads * S
+            k = picked(kv.keys).reshape(lead, 1, -1, D)
+            v = picked(kv.values).reshape(lead, 1, k.shape[2], -1)
+            qg = q.reshape(B, self.n_kv_heads, G, S, D).transpose(0, 1, 3, 2, 4)
+            qg = qg.reshape(lead, G, 1, D)
+            m = mx.broadcast_to(valid[:, None], (B, self.n_kv_heads, *valid.shape[1:]))
+            out = mx.fast.scaled_dot_product_attention(
+                qg, k, v, scale=self.scale, mask=m.reshape(lead, 1, 1, -1))
+            out = out.reshape(B, self.n_kv_heads, S, G, -1).transpose(0, 1, 3, 2, 4)
+            return out.reshape(B, H, S, -1)
+
+    return QuantizedCacheAttention
+
+
+def install_attention(model: "nn.Module") -> None:
+    """Put `_attention_class()` in place of each attention layer's `self_attn`,
+    sharing its parameters and settings."""
+    cls = _attention_class()
+    for layer in model.model.layers:
+        if layer.layer_type != "full_attention":
+            continue
+        old = layer.self_attn
+        new = dict.__new__(cls)
+        new.__dict__.update(old.__dict__)
+        # A Module keeps its arrays and submodules as dict items; `Module.update` is
+        # the parameter-tree update, not this.
+        dict.update(new, old)
+        layer.self_attn = new
+
+
+def _is_quantized_cache(cache) -> bool:
+    from mlx_lm.models.cache import QuantizedKVCache
+    return isinstance(cache, QuantizedKVCache)
+
+
 def table_path(gguf_path: str) -> str:
     """The split holding the n-gram table: `-00002-of-00002` beside `-00001-of-`."""
     import re
@@ -686,30 +801,45 @@ def load_dir(model_path: str, config: Optional[dict] = None) -> "nn.Module":
             config = json.load(f)
     if not is_pack(config):
         raise ValueError(f"{model_path} is not a Qwen4 GGUF model directory")
-    return load(config[_CONFIG_FIELD]["file"], config[_CONFIG_FIELD]["table"]["file"])
+    stamp = config[_CONFIG_FIELD]
+    model = _load_repack(model_path, stamp)
+    if model is not None:
+        return model
+    model, slots = _convert(stamp["file"], stamp["table"]["file"])
+    _save_repack(model_path, model, slots, "bfloat16")
+    return model
 
 
-def load(gguf_path: str, table: Optional[str] = None,
-         dtype: "Optional[mx.Dtype]" = None) -> "nn.Module":
-    """mlx-lm's qwen4_exp model around a Qwen4 GGUF (first split) and its n-gram
-    table (`table`, default: the second split beside it)."""
+# The converted model, saved beside its config so later starts skip the conversion
+# (row permutations, the float casts, the header walk over ~1,500 tensors). Not
+# `weights.safetensors`: chad 2.5.0 shares this cache root, and its pruning deletes
+# any file of that name whose directory it cannot read as a 27B pack.
+_REPACK = "qwen4.safetensors"
+_REPACK_VERSION = 1
+_REPACK_HEADROOM = 2 << 30
+
+
+def repack_gb(gguf_path: str) -> float:
+    """What the converted copy adds on disk: the first split's size again (the
+    n-gram table is read in place and never copied)."""
+    return os.path.getsize(gguf_path) / 1e9
+
+
+def _skeleton(gguf_path: str, table: Optional[str], dtype):
+    """(model, geometry): mlx-lm's qwen4_exp for the file's header with the
+    memory-mapped n-gram table in place, every other weight still mlx-lm's default."""
     import gguf
-    import mlx.core as mx
-    import mlx.nn as nn
     import numpy as np
-    from mlx.utils import tree_flatten
     from mlx_lm.models import qwen4_exp
 
     from . import mlx_gguf
 
-    dtype = dtype or mx.bfloat16
     reader = gguf.GGUFReader(gguf_path)
     g = read_geometry(reader)
     args = qwen4_exp.ModelArgs(model_type="qwen4_moe", text_config=text_config(g))
     model = qwen4_exp.Model(args)
-    GGUFSwitchLinear, GGUFNGramTable = _module_classes()
-    GGUFLinear, GGUFEmbedding = gguf_pack._module_classes()
-
+    _, GGUFNGramTable = _module_classes()
+    install_attention(model)
     # The n-gram table replaces mlx-lm's module before anything evaluates its
     # (lazily initialized) 16 tables.
     treader = gguf.GGUFReader(table or table_path(gguf_path))
@@ -729,6 +859,140 @@ def load(gguf_path: str, table: Optional[str] = None,
         ple.ple_embedding = GGUFNGramTable(
             args.text, ple_layer_index=g.ple_layers.index(i), table=tdata, qtype=tq, g=g,
             dtype=dtype)
+    return model, g, reader
+
+
+def _load_repack(model_path: str, stamp: dict) -> "Optional[nn.Module]":
+    """The model from the saved copy, or None when there is none, it is another
+    version's, or it does not fit (the caller converts again and overwrites it)."""
+    import mlx.core as mx
+
+    path = os.path.join(model_path, _REPACK)
+    if not os.path.isfile(path):
+        return None
+    try:
+        # SAFETY: mx.load's stub unions .npy/.npz returns; a .safetensors path with
+        # return_metadata=True returns (name -> array, name -> string metadata).
+        arrays, meta = cast("tuple[dict[str, mx.array], dict[str, str]]",
+                            mx.load(path, return_metadata=True))
+        head = json.loads(meta["chad_qwen4_repack"])
+        if head["version"] != _REPACK_VERSION:
+            return None
+        slots = {name: gguf_pack.Slot(kind=str(v["kind"]), qtype=int(v["qtype"]),
+                                      in_dims=int(v["in_dims"]), out_dims=int(v["out_dims"]))
+                 for name, v in head["slots"].items()}
+        # The float width the modules were built at (the n-gram table decodes to it).
+        dtype = {"bfloat16": mx.bfloat16, "float16": mx.float16,
+                 "float32": mx.float32}[head["dtype"]]
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError) as e:
+        log.warning("Qwen4 converted copy at %s unreadable (%s); converting again", path, e)
+        return None
+    GGUFSwitchLinear, _ = _module_classes()
+    GGUFLinear, GGUFEmbedding = gguf_pack._module_classes()
+    model, _, _ = _skeleton(stamp["file"], stamp["table"]["file"], dtype)
+    try:
+        for name, s in slots.items():
+            w = arrays[name + ".weight"]
+            if s.kind == "switch":
+                module = GGUFSwitchLinear(w, s.qtype, s.in_dims)
+            elif s.kind == "embedding":
+                module = GGUFEmbedding(w, s.qtype, s.in_dims, dtype)
+            else:
+                module = GGUFLinear(w, s.qtype, s.in_dims, arrays.get(name + ".gather"))
+            gguf_pack._assign(model, name, module)
+        model.load_weights(list(arrays.items()), strict=True)
+    except (ValueError, KeyError) as e:
+        log.warning("Qwen4 converted copy at %s does not fit the model (%s); converting "
+                    "again", path, e)
+        return None
+    model.eval()
+    mx.eval(model.parameters())
+    log.info("Qwen4 GGUF loaded from its converted copy %s (%s)", path, stamp["file"])
+    return model
+
+
+def _save_repack(model_path: str, model: "nn.Module",
+                 slots: "dict[str, gguf_pack.Slot]", dtype: str) -> None:
+    """Write the converted model beside its config, by rename so a reader never sees
+    half a file. Best effort: without the space for it every start converts, and
+    says so."""
+    import shutil
+    from dataclasses import asdict
+
+    import mlx.core as mx
+    from mlx.utils import tree_flatten
+
+    arrays = dict(tree_flatten(model.parameters()))
+    need = sum(a.nbytes for a in arrays.values())
+    _prune_stale_repacks(os.path.dirname(os.path.abspath(model_path)))
+    free = shutil.disk_usage(model_path).free
+    if free < need + _REPACK_HEADROOM:
+        log.warning("Qwen4 converted copy skipped: %.1f GB free at %s, needs %.1f GB; "
+                    "every start will convert the file again", free / 1e9, model_path,
+                    need / 1e9)
+        return
+    head = {"version": _REPACK_VERSION, "dtype": dtype,
+            "slots": {name: asdict(v) for name, v in slots.items()}}
+    final = os.path.join(model_path, _REPACK)
+    tmp = os.path.join(model_path, f"qwen4.{os.getpid()}.tmp.safetensors")
+    try:
+        mx.save_safetensors(tmp, arrays, metadata={"chad_qwen4_repack": json.dumps(head)})
+        os.replace(tmp, final)
+        log.info("Qwen4 converted copy written: %s (%.1f GB)", final, need / 1e9)
+    except OSError as e:
+        log.warning("Qwen4 converted copy not written (%s); every start will convert "
+                    "again", e)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+
+def _prune_stale_repacks(root: str) -> None:
+    """Delete the converted copies no load can reach again: a directory whose GGUF or
+    table is gone or was replaced, or that an older schema built. Each is the size of
+    the model; the small config and tokenizer files stay."""
+    for entry in os.scandir(root):
+        weights = os.path.join(entry.path, _REPACK)
+        if not os.path.isfile(weights):
+            continue
+        try:
+            with open(os.path.join(entry.path, "config.json")) as f:
+                stamp = json.load(f)[_CONFIG_FIELD]
+            live = (stamp["schema"] == _SCHEMA
+                    and _stamp(stamp["file"]) == {k: stamp[k] for k in ("file", "size", "mtime_ns")}
+                    and _stamp(stamp["table"]["file"]) == stamp["table"])
+        except (OSError, ValueError, KeyError, TypeError):
+            live = False
+        if not live:
+            os.remove(weights)
+            log.info("Qwen4 converted copy removed, its file changed or is gone: %s", weights)
+
+
+def load(gguf_path: str, table: Optional[str] = None,
+         dtype: "Optional[mx.Dtype]" = None) -> "nn.Module":
+    """mlx-lm's qwen4_exp model around a Qwen4 GGUF (first split) and its n-gram
+    table (`table`, default: the second split beside it), converted from the file."""
+    return _convert(gguf_path, table, dtype)[0]
+
+
+def _convert(gguf_path: str, table: Optional[str] = None,
+             dtype: "Optional[mx.Dtype]" = None,
+             ) -> "tuple[nn.Module, dict[str, gguf_pack.Slot]]":
+    """The model built from the GGUF itself, and the modules it put in place of
+    mlx-lm's (what a saved copy needs to build them again)."""
+    import gguf
+    import mlx.core as mx
+    import mlx.nn as nn
+    import numpy as np
+    from mlx.utils import tree_flatten
+
+    from . import mlx_gguf
+
+    dtype = dtype or mx.bfloat16
+    model, g, reader = _skeleton(gguf_path, table, dtype)
+    GGUFSwitchLinear, _ = _module_classes()
+    GGUFLinear, GGUFEmbedding = gguf_pack._module_classes()
+    slots: dict[str, gguf_pack.Slot] = {}
 
     want = set(dict(tree_flatten(model.parameters())))
     got: set[str] = set()
@@ -761,6 +1025,7 @@ def load(gguf_path: str, table: Optional[str] = None,
                 n_exp, out_dims, in_dims = (int(t.shape[2]), int(t.shape[1]), int(t.shape[0]))
                 w = mx.array(raw.reshape(n_exp, out_dims, -1))
                 assign(p.path, GGUFSwitchLinear(w, qtype, in_dims))
+                slots[p.path] = gguf_pack.Slot("switch", qtype, in_dims, out_dims)
                 got.add(p.path + ".weight")
                 formats[t.tensor_type.name] = formats.get(t.tensor_type.name, 0) + 1
                 mx.eval(w)
@@ -790,6 +1055,7 @@ def load(gguf_path: str, table: Optional[str] = None,
                     gather = (mx.array(gguf_pack.out_proj_gather(g).astype(np.uint32))
                               if p.col_gather else None)
                     assign(p.path, GGUFLinear(w, qtype, in_dims, gather))
+                slots[p.path] = gguf_pack.Slot(kind, qtype, in_dims, int(w.shape[0]))
                 formats[t.tensor_type.name] = formats.get(t.tensor_type.name, 0) + 1
                 got.add(p.path + ".weight")
                 mx.eval(w)
@@ -847,4 +1113,4 @@ def load(gguf_path: str, table: Optional[str] = None,
     mx.eval(model.parameters())
     log.info("Qwen4 GGUF loaded: %s, %d layers, formats %s", gguf_path, g.n_layers,
              ", ".join(f"{k}x{v}" for k, v in sorted(formats.items())))
-    return model
+    return model, slots
