@@ -8,3 +8,7 @@ masks secrets, so it necessarily contains fake ones (an sk- shaped string, a ghp
 token, AWS's own documented example key). They are fixtures, not credentials —
 allowlist the file, not the rules, so a real secret anywhere else still fails the scan."""
 paths = ['''tests/test_log_redaction\.py''']
+# `chad_gguf_qwen4` is the name of a config.json field (gguf_qwen4._CONFIG_FIELD). An
+# earlier commit on the Qwen4 branch assigned it to a constant called _KEY, which the
+# generic-api-key rule reads as a credential; the scan walks every commit of a PR.
+regexes = ['''chad_gguf_qwen4''']

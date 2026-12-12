@@ -67,6 +67,7 @@ class ScriptedEngine:
         self.cache_dir = None          # None disables the warm-start prefix path entirely
         self._cached_ids = []          # kept for seam compatibility; never populated
         self.reasoning_effort_default = None
+        self.reasoning_efforts = None
         self.tok = _FakeTok()
 
     def generate(self, prompt_ids, max_tokens=2048, on_token=None, stop_texts=None,

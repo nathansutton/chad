@@ -218,6 +218,9 @@ class BaseEngine(Protocol):
     # A chat-template `reasoning_effort` the loaded weights want passed when the user
     # set none (a loader that disagrees with its template's default); None = template's.
     reasoning_effort_default: Optional[str]
+    # The `reasoning_effort` values the loaded model's template accepts, when its
+    # loader knows them (Qwen4's raises on any other); None = unchecked.
+    reasoning_efforts: Optional[tuple[str, ...]] = None
 
     # --- generation ------------------------------------------------------
     def generate(

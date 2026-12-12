@@ -19,6 +19,13 @@ from chad import gguf_pack
 
 gguf = pytest.importorskip("gguf")
 
+# Loading the 27B through mlx-lm's qwen3_5 needs the layout mlx-lm 0.31 had; the
+# header, name and row-order tests above it are pure and run everywhere.
+legacy_graph = pytest.mark.skipif(
+    not gguf_pack.legacy_mlx_lm(),
+    reason="27B kernel stack: written against mlx-lm 0.31's layout, which the pinned "
+    "mlx-lm no longer has (see gguf_pack.LEGACY_MODEL_MESSAGE)")
+
 NK, R, D = 4, 3, 32         # key heads, value heads per key head, head dim
 
 
@@ -338,10 +345,12 @@ def test_materialize_writes_a_routable_config(tiny):
     assert os.path.isfile(os.path.join(out, "tokenizer_config.json"))
 
 
+@legacy_graph
 def test_loaded_model_matches_mlx_lm_on_the_same_weights(tiny):
     _assert_matches_mlx_lm(*tiny)
 
 
+@legacy_graph
 def test_float_gate_projections_load_and_match_mlx_lm(tmp_path):
     _assert_matches_mlx_lm(*_pack(tmp_path, float_gates=True))
 
@@ -373,6 +382,7 @@ def _assert_matches_mlx_lm(g: gguf_pack.Geometry, expect: dict, out: str) -> Non
         assert rel(got, truth) < 2 * rel(bf16, truth) + 1e-3, (n, rel(got, truth))
 
 
+@legacy_graph
 def test_fastpath_decode_matches_the_unfused_model(tiny, tmp_path):
     """The compiled S=1 step and the same-format fusions change the op graph, not
     the math: greedy-width decode logits stay within bf16 rounding of the stock
@@ -442,6 +452,7 @@ def test_materialize_needs_a_tokenizer(tiny, tmp_path):
         gguf_pack.materialize(path, cache_root=str(tmp_path / "other"), donor_dir=str(empty))
 
 
+@legacy_graph
 def test_the_second_load_reads_the_repack_and_computes_the_same(tiny):
     """The first load converts the GGUF and saves the result; the next reads that
     instead, with the same modules and bit-identical logits."""
@@ -466,6 +477,7 @@ def test_the_second_load_reads_the_repack_and_computes_the_same(tiny):
         assert mx.array_equal(first(ids[:, :n]), second(ids[:, :n])), n
 
 
+@legacy_graph
 def test_a_repack_from_another_version_is_converted_again(tiny):
     mx = pytest.importorskip("mlx.core")
     _, _, out = tiny
@@ -483,6 +495,7 @@ def test_a_repack_from_another_version_is_converted_again(tiny):
     assert gguf_pack._load_repack(out, cfg) is not None
 
 
+@legacy_graph
 def test_a_garbled_repack_is_converted_again(tiny):
     pytest.importorskip("mlx.core")
     _, _, out = tiny
@@ -494,6 +507,7 @@ def test_a_garbled_repack_is_converted_again(tiny):
     assert gguf_pack._load_repack(out, cfg) is not None
 
 
+@legacy_graph
 def test_a_replaced_file_drops_the_old_repack(tiny, tmp_path):
     """A new upstream revision gets a new directory; the old one's model-sized repack
     can never load again, so the next save deletes it."""

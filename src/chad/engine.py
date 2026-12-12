@@ -184,6 +184,16 @@ def peek_kv_footprint(model_id: str) -> tuple:
         with open(cfg_path) as f:
             cfg = json.load(f)
         tc = cfg.get("text_config", cfg)
+        from . import gguf_qwen4
+        if gguf_qwen4.is_pack(cfg):
+            # Mirror _resolve_kv_bits: 8-bit unless CHAD_KV_BITS says otherwise. The
+            # first split is what loads, the table stays on disk.
+            env_bits = config.env_int("CHAD_KV_BITS", -1)
+            bits = env_bits if env_bits >= 0 else 8
+            # The MTP block keeps rows too, when the file has one and it is loaded.
+            mtp = int(cfg[gguf_qwen4.CONFIG_MTP]) > 0 and not config.flag("CHAD_NO_MTP")
+            return (gguf_qwen4.kv_bytes_per_token(tc, bits, mtp), gguf_qwen4.file_size(cfg),
+                    bits)
         n_layers = int(tc.get("num_hidden_layers") or 0)
         types = tc.get("layer_types") or []
         if types:
@@ -425,6 +435,16 @@ class _KeyedSampler:
         return mx.random.categorical(scaled, key=sub)
 
 
+def _is_attention_cache(c) -> bool:
+    """True for a cache layer that grows a row per token and trims by offset: a plain
+    or quantized KVCache, or Qwen4's pair (keys and values, plain or quantized, then
+    the indexer's keys)."""
+    kinds = (cache_utils.KVCache, cache_utils.QuantizedKVCache)
+    if isinstance(c, kinds):
+        return True
+    return isinstance(c, cache_utils.CacheList) and all(type(m) in kinds for m in c.caches)
+
+
 @dataclass
 class Engine:
     model_id: str = "mlx-community/Qwen2.5-Coder-3B-Instruct-4bit"
@@ -515,6 +535,14 @@ class Engine:
     # kernel the ladder (~33 ms per extra row) pinned the width at 4.
     dflash: bool = True
     dflash_num_draft: int = 7
+    # Qwen4's drafter is its own MTP block (gguf_qwen4._mtp_classes), which ships in
+    # the GGUF: one more attention layer that predicts a token ahead of the main
+    # model, and further when fed its own output. It drives the same verified
+    # speculation as DFlash2 (_generate_spec), so output is distributed as plain
+    # decoding at any temp. CHAD_NO_MTP leaves the block unloaded; CHAD_MTP_DRAFT
+    # caps how many tokens a round drafts (llama.cpp's default is 3).
+    mtp: bool = True
+    mtp_num_draft: int = 3
     # Per-round verified-width schedule (mlx_dflash.block_policy): the block
     # is drafted whole either way; this picks how many of its proposals to
     # verify from recent acceptance and the measured round-cost ladder. ON,
@@ -541,6 +569,16 @@ class Engine:
     # A chat-template default the loaded weights need overridden (the Prism pack's
     # template says xhigh where the shipped model's says medium); None = the template's.
     reasoning_effort_default: Optional[str] = field(init=False, default=None)
+    # The efforts the loaded model's template accepts, when its loader knows them
+    # (None: unchecked). The agent drops a setting outside them instead of letting
+    # every render raise.
+    reasoning_efforts: Optional[tuple[str, ...]] = field(init=False, default=None)
+    # True once a Qwen4 GGUF is loaded (gguf_qwen4): mlx-lm's qwen4_exp graph, whose
+    # attention layers cache a pair (keys/values + the QSA indexer's keys).
+    _qwen4: bool = field(init=False, default=False)
+    # True when the loaded Qwen4 carries its MTP block: the cache list then ends with
+    # the block's pair and the held residual (gguf_qwen4.make_mtp_cache).
+    _mtp: bool = field(init=False, default=False)
     _cache: Any = field(init=False, default=None)
     _cached_ids: list = field(init=False, default_factory=list)
     # Token ids generated in the CURRENT turn, for the presence penalty. Reset at
@@ -660,10 +698,19 @@ class Engine:
         self._model_path = path
         self._load_weights(path)
         self._read_model_shape(path)
+        _log_mlx_provenance()
+        if self._qwen4:
+            # None of the kernels below were written for this graph: the fast path
+            # and the drafter are the 27B's, and the quantized-KV kernel replaces a
+            # bare KVCache where Qwen4 keeps a pair (attention + indexer) per layer.
+            self._resolve_kv_bits(False)
+            self._install_memory_clamp()
+            self._reset_cache()
+            self.kv_bytes_per_token = self._measure_kv_bytes_per_token()
+            return time.time() - t0
         # Decode fast-path (fused projections + compiled S=1 layer step) for the
         # dense qwen3_5 hybrid; silent no-op on any other model or on failure.
         from . import mlx_fastpath
-        _log_mlx_provenance()
         self.fastpath = mlx_fastpath.install(self.model, model_path=path)
         if not self.fastpath and not config.flag("CHAD_NO_FASTPATH"):
             # install() says why when it declines a Prism pack or fails outright;
@@ -717,6 +764,9 @@ class Engine:
         with prism_pack.quiet_tokenizer_load() if prism else contextlib.nullcontext():
             self.tok = load_tokenizer(model_path, eos_token_ids=eos)
         override, self.effective_ctx = self._ctx_override(path)
+        from . import gguf_pack, gguf_qwen4
+        if (prism or gguf_pack.is_gguf_pack(cfg)) and not gguf_pack.legacy_mlx_lm():
+            raise RuntimeError(gguf_pack.LEGACY_MODEL_MESSAGE)
         if prism:
             if override:
                 cfg = {**cfg, "text_config": {**cfg["text_config"], **override}}
@@ -728,7 +778,19 @@ class Engine:
             return
         # A GGUF model directory names a file of llama.cpp blocks; mlx-lm would find
         # no safetensors at all. chad's own loader keeps the blocks as they are.
-        from . import gguf_pack
+        if gguf_qwen4.is_pack(cfg):
+            want_mtp = self.mtp and not config.flag("CHAD_NO_MTP")
+            self.model = gguf_qwen4.load_dir(str(model_path), cfg, mtp=want_mtp)
+            self.reasoning_effort_default = gguf_qwen4.REASONING_EFFORT_DEFAULT
+            self.reasoning_efforts = gguf_qwen4.REASONING_EFFORTS
+            self._qwen4 = True
+            self._mtp = gguf_qwen4.has_mtp(self.model)
+            # Qwen4 drafts with its own MTP block, never DFlash: memory on a 24 GB
+            # Mac has no room for a second drafter.
+            self.dflash = False
+            self.mtp_num_draft = max(0, config.env_int("CHAD_MTP_DRAFT", self.mtp_num_draft))
+            self._dflash_ladder = list(_MTP_ROUND_COSTS)
+            return
         if gguf_pack.is_gguf_pack(cfg):
             if override:
                 cfg = {**cfg, "text_config": {**cfg["text_config"], **override}}
@@ -769,6 +831,17 @@ class Engine:
         unfused path — the user asked, warn but obey). Draft-model (speculative)
         setups stay fp16: that path was never validated against a quantized
         cache."""
+        if self._qwen4:
+            # No kernel to cover: Qwen4's attention gathers the rows its indexer
+            # picked and dequantizes those (gguf_qwen4._attention_class), so the
+            # quantized cache costs a step the same few thousand rows at any context.
+            if self.kv_bits is None:
+                self.kv_bits = 8
+                log.info("KV cache: attention keys and values quantized 8-bit group-64 "
+                         "by default; CHAD_KV_BITS=0 restores fp16")
+            elif not self.kv_bits:
+                self.kv_bits = None
+            return
         from . import mlx_qsdpa
         gqa = self._n_attn_heads // self._n_kv_heads if self._n_kv_heads else 0
         covered = qsdpa_ok and mlx_qsdpa.covers(self._head_dim, gqa)
@@ -835,9 +908,10 @@ class Engine:
             # are uint32, so take the first float parameter rather than guess.
             # SAFETY: tree_flatten yields (path, array) pairs; the stub types it
             # loosely enough that mypy reads the element as a str.
-            dt = next((p.dtype for _, p in tree_flatten(  # type: ignore[misc]
-                self.model.parameters())
-                if p.dtype in (mx.float16, mx.bfloat16)), None)
+            params: list = [p for _, p in tree_flatten(  # type: ignore[misc, str-unpack]
+                self.model.parameters())]
+            dt = next((p.dtype for p in params
+                       if p.dtype in (mx.float16, mx.bfloat16)), None)
             if dt is None:
                 return
             t0 = time.time()
@@ -886,7 +960,7 @@ class Engine:
             self._prefill(list(range(100, 100 + probe)))
             mx.eval([c.state for c in self._cache])
             bpt = 0.0
-            for c in self._cache:
+            for c in self._attention_leaves():
                 if isinstance(c, (cache_utils.KVCache, cache_utils.QuantizedKVCache)):
                     for entry in (c.keys, c.values):
                         arrs = entry if isinstance(entry, (tuple, list)) else (entry,)
@@ -917,6 +991,9 @@ class Engine:
 
     def _reset_cache(self):
         self._cache = cache_utils.make_prompt_cache(self.model)
+        if self._mtp:
+            from . import gguf_qwen4
+            self._cache = list(self._cache) + gguf_qwen4.make_mtp_cache()
         if self.kv_bits:
             # Quantized-from-start attention cache (follow-on): the
             # layer types never change mid-session, so trim/rewind stay valid
@@ -924,9 +1001,14 @@ class Engine:
             # mutates rows below the write point). Prefill over it runs
             # dequant + fused fp16 sdpa, decode the fused quantized kernel —
             # both installed by mlx_qsdpa at load().
+            def quantized():
+                return cache_utils.QuantizedKVCache(group_size=64, bits=self.kv_bits)
+            # A Qwen4 pair quantizes its keys and values; the indexer's keys (a
+            # quarter of the bytes, scored in full every step) stay fp16.
             self._cache = [
-                cache_utils.QuantizedKVCache(group_size=64, bits=self.kv_bits)
-                if type(c) is cache_utils.KVCache else c
+                quantized() if type(c) is cache_utils.KVCache
+                else cache_utils.CacheList(quantized(), *c.caches[1:])
+                if isinstance(c, cache_utils.CacheList) else c
                 for c in self._cache
             ]
         self._cached_ids = []
@@ -953,14 +1035,17 @@ class Engine:
         # draft quality injected so accept, partial-accept and total-rejection are all
         # exercised; the trimmable PLD path is covered in test_engine.py tier 2.) That
         # un-gates PLD on a cache `can_trim_prompt_cache` calls non-trimmable.
+        # Qwen4's attention layers hold a CacheList of two KVCaches (keys/values, and
+        # the QSA indexer's raw keys with each block's pooled key written at its last
+        # row). Both trim by offset, and a row of either depends only on rows at or
+        # before it, so trim + re-feed rewrites exactly what it dropped: the same
+        # rollback applies (tests/test_engine_qwen4.py).
         self._pld_hybrid = (
             not self._trimmable
             and bool(self._cache)
-            and all(isinstance(c, (cache_utils.KVCache, cache_utils.ArraysCache,
-                                   cache_utils.QuantizedKVCache))
+            and all(isinstance(c, cache_utils.ArraysCache) or _is_attention_cache(c)
                     for c in self._cache)
-            and any(isinstance(c, (cache_utils.KVCache, cache_utils.QuantizedKVCache))
-                    for c in self._cache)
+            and any(_is_attention_cache(c) for c in self._cache)
         )
 
     # -- on-disk KV checkpoints -------------------------------------------
@@ -982,6 +1067,9 @@ class Engine:
         # path for the whole session
         h.update(f"kv{self.kv_bits or 0}".encode())
         h.update(b"\x00")
+        if self._mtp:
+            # ...and whether the cache carries the MTP block's entries.
+            h.update(b"mtp\x00")
         # ...and so is the context window: above the native window load() applies a
         # YaRN rope override, and the same ids cached under a different rope are a
         # different cache
@@ -1143,7 +1231,9 @@ class Engine:
         return True
 
     def _n_model_layers(self) -> int:
-        return len(self.model.layers)
+        """Entries a cache for this model holds: one per layer, and the MTP block's
+        two when it is loaded."""
+        return len(self.model.layers) + (2 if self._mtp else 0)
 
     # -- hybrid (qwen3_5) speculative rollback primitives ------------------
     # The recurrent (Gated-DeltaNet) layers can't be trimmed, but they reassign
@@ -1179,9 +1269,19 @@ class Engine:
             c.cache = list(arrs)
 
     def _trim_kv(self, n):
-        kv = [c for c in self._cache
-              if isinstance(c, (cache_utils.KVCache, cache_utils.QuantizedKVCache))]
+        kv = [c for c in self._cache if _is_attention_cache(c)]
         cache_utils.trim_prompt_cache(kv, n)
+
+    def _attention_leaves(self) -> list:
+        """Every cache object that grows a row per token: each attention layer's
+        cache, or the members of the pair a Qwen4 layer keeps."""
+        out = []
+        for c in self._cache or []:
+            if isinstance(c, cache_utils.CacheList):
+                out.extend(c.caches)
+            elif not isinstance(c, cache_utils.ArraysCache):
+                out.append(c)
+        return out
 
     def _take_rewind_snapshot(self, pos: int) -> None:
         """Capture the turn-boundary rewind point: the recurrent state as of `pos`
@@ -1538,10 +1638,15 @@ class Engine:
         Without it the transient is flat (~1.35 GB from 16k to 41k context, against
         3.3 GB at 41k with it). A caught OOM there rebuilds the cache instead
         (`_replay_after_oom`)."""
-        if any(type(c) is cache_utils.QuantizedKVCache for c in self._cache):
+        if any(type(c) is cache_utils.QuantizedKVCache for c in self._attention_leaves()):
             return None
         snap = []
-        for c in self._cache:
+        # A CacheList's own attributes are just its members: snapshot those, whose
+        # offsets are what a failed chunk leaves advanced.
+        leaves = [c for c in self._cache if not isinstance(c, cache_utils.CacheList)]
+        leaves += [m for c in self._cache if isinstance(c, cache_utils.CacheList)
+                   for m in c.caches]
+        for c in leaves:
             d = {k: (list(v) if isinstance(v, list) else v)
                  for k, v in c.__dict__.items()}
             snap.append((c, d))
@@ -1606,7 +1711,7 @@ class Engine:
         False while a quantized layer has no buffers yet (a cold cache before its
         first chunk), so the caller asks again once it has."""
         sized = True
-        for c in self._cache or []:
+        for c in self._attention_leaves():
             if type(c) is not cache_utils.QuantizedKVCache:
                 continue
             if c.keys is None:
@@ -1762,7 +1867,7 @@ class Engine:
         # available for quote-heavy workloads
         # (file rewrites, large verbatim edits) where recurrence is the norm.
         if (config.flag("CHAD_USE_PLD") and self.prompt_lookup and self.pld_wide
-                and self._pld_hybrid and not self._trimmable):
+                and self._pld_hybrid and not self._trimmable and not self._qwen4):
             return self._generate_pld_wide(prompt_ids, max_tokens, on_token,
                                            stop_texts, should_stop, on_prefill,
                                            on_prefill_progress, stop_condition,
@@ -1780,6 +1885,13 @@ class Engine:
                                        on_token, stop_texts, should_stop,
                                        on_prefill, on_prefill_progress,
                                        stop_condition, think_ceiling)
+        # Qwen4: the same loop, drafted by the model's own MTP block.
+        if self._mtp and self.mtp_num_draft > 0 and self._pld_hybrid:
+            return self._generate_spec(prompt_ids, max_tokens,
+                                       on_token, stop_texts, should_stop,
+                                       on_prefill, on_prefill_progress,
+                                       stop_condition, think_ceiling,
+                                       drafter_cls=_MTPDrafter)
 
         # Prompt-lookup decoding path: needs greedy decoding (exact),
         # an unquantized cache, and a trimmable cache (cheap rollback). A qwen3_5-style
@@ -1980,7 +2092,7 @@ class Engine:
         the ledger's length (the recurrent layers have no position to check, but advance
         in the same forwards); otherwise it is dropped."""
         ledger = self._cached_ids if fed_ids is None else fed_ids
-        offsets = [c.offset for c in self._cache if hasattr(c, "offset")]
+        offsets = [c.offset for c in self._attention_leaves() if hasattr(c, "offset")]
         if offsets and all(o == len(ledger) for o in offsets):
             self._cached_ids = list(ledger)
         else:
@@ -2639,13 +2751,21 @@ class Engine:
 
             mc = self._cache
             eos = self._eos_ids()
-            lm = self.model.language_model
-            embed = lm.model.embed_tokens
+            if self._qwen4:
+                # mlx-lm's qwen4_exp: the model is its own language model, and its
+                # forward (gguf_qwen4's DraftingModel) keeps the MTP cache itself.
+                embed = self.model.model.embed_tokens
+                _hidden = self.model.model
+                _logits = self.model.lm_head
+            else:
+                lm = self.model.language_model
+                embed = lm.model.embed_tokens
+                _hidden = lm.model
 
-            def _logits(h):
-                if lm.args.tie_word_embeddings:
-                    return embed.as_linear(h)
-                return lm.lm_head(h)
+                def _logits(h):
+                    if lm.args.tie_word_embeddings:
+                        return embed.as_linear(h)
+                    return lm.lm_head(h)
 
             hybrid = self._pld_hybrid and not self._trimmable
             t0 = time.time() - stats.prefill_s   # includes what _sync_to already read
@@ -2739,7 +2859,7 @@ class Engine:
                 try:
                     mlx_fastpath.GDN_COLLECTOR = coll
                     with drafter.tapped():
-                        hid = lm.model(y[None], cache=mc)
+                        hid = _hidden(y[None], cache=mc)
                     logits = _logits(hid)[0]
                 finally:
                     mlx_fastpath.GDN_COLLECTOR = None
@@ -2835,12 +2955,6 @@ class Engine:
                     policy.record(k, n_acc,
                                   stopped_early=(n_acc > 0
                                                  and draft[n_acc - 1] in eos))
-                if policy is not None:
-                    # The measured wall of THIS round (draft + verify + the one
-                    # host sync) re-prices its depth in the policy's cost table —
-                    # the seed ladder only has to be right about shape, not units.
-                    policy.observe_cost(k, time.time() - round_t0)
-
                 # -- roll the main cache back over rejected drafts --------------
                 if k - n_acc > 0:
                     if hybrid:
@@ -2856,7 +2970,11 @@ class Engine:
                             # paid only on rejection. The conv window after n
                             # tokens of a chunk is conv_input[:, n : n+nk];
                             # attention KV trims natively. No re-feed forward.
-                            from mlx_lm.models.qwen3_5 import gated_delta_update
+                            # SAFETY: only mlx_fastpath's GDN fills the collector,
+                            # and it installs only on mlx-lm's qwen3_5 as 0.31 had it.
+                            from mlx_lm.models.qwen3_5 import (  # type: ignore[attr-defined]
+                                gated_delta_update,
+                            )
                             n_keep = n_acc + 1
                             for c, ci, (q_, k_, v_, a_, b_, A_log, dt_bias,
                                         st0, use_k) in zip(
@@ -2883,6 +3001,13 @@ class Engine:
                             mx.eval([c.state for c in mc])
                     else:
                         cache_utils.trim_prompt_cache(mc, k - n_acc)
+
+                if policy is not None:
+                    # The measured wall of THIS round (draft + verify + the one
+                    # host sync, and the re-feed when a rejection needed one)
+                    # re-prices its depth in the policy's cost table — the seed
+                    # ladder only has to be right about shape, not units.
+                    policy.observe_cost(k, time.time() - round_t0)
 
                 # -- reconcile the drafter --------------------------------------
                 # Whatever the drafter keeps about committed positions is updated
@@ -2930,7 +3055,7 @@ class Engine:
                                                      add_special_tokens=False))
                     y2 = mx.array([y_val] + close_ids, dtype=mx.uint32)
                     with drafter.tapped():
-                        hid2 = lm.model(y2[None], cache=mc)
+                        hid2 = _hidden(y2[None], cache=mc)
                     fused2 = drafter.collect()
                     logits2 = _logits(hid2)[0, -1]
                     if self.temp > 0:
@@ -3092,3 +3217,81 @@ class _DFlashDrafter:
     def after_inject(self, y_val, close_ids, hid2, fused2):
         self.pending = (fused2 if self.pending is None
                         else mx.concatenate([self.pending, fused2], axis=1))
+
+
+# Seed for the MTP round-cost ladder: T(d) / T(0) for a round that drafts d tokens.
+# Not measured on a Mac yet. Each draft is one layer and the output matrix; each row
+# of the verify routes its own experts, so a row costs more here than on a dense
+# model. The policy re-prices every depth from the rounds it runs.
+_MTP_ROUND_COSTS = (1.0, 1.5, 1.9, 2.3, 2.7, 3.1, 3.5, 3.9)
+
+
+class _MTPDrafter:
+    """Drafter strategy for Engine._generate_spec on Qwen4: the model's own MTP block.
+
+    The block's cache is part of the engine's (the two entries after the layers'),
+    and the model's forward writes its rows for every token the main model reads, so
+    there is nothing to tap, collect or reconcile here. A draft feeds the pending
+    token and the held residual of the position before it through the block, takes
+    a token from its head, and feeds that token and the block's own residual back in
+    for the next one. Those steps write rows too; they are trimmed before the verify,
+    whose forward writes the committed tokens' rows from the main model's residuals."""
+
+    def __init__(self, eng, embed, logits_fn):
+        from . import mlx_dflash
+        self.eng = eng
+        self.embed = embed
+        self.logits = logits_fn
+        self.mtp = eng.model.model.mtp
+        self.cap = max(0, min(int(eng.mtp_num_draft), mlx_dflash.WidthPolicy.MAX_DEPTH))
+        self.policy = mlx_dflash.block_policy(self.cap, eng._dflash_ladder)
+
+    @contextlib.contextmanager
+    def tapped(self):
+        yield
+
+    def start_turn(self):
+        pass
+
+    def depth(self) -> int:
+        return self.policy.depth()
+
+    def collect(self):
+        return None
+
+    def on_prefill_chunk(self):
+        pass
+
+    def propose(self, k, y_val, rng):
+        eng = self.eng
+        rows, held = eng._cache[-2], eng._cache[-1]
+        residual = held[0]
+        if residual is None:
+            # Nothing read yet: the first position pairs with zeros, as in the
+            # model's own forward.
+            residual = mx.zeros((1, 1, self.mtp.d * self.mtp.hc), dtype=self.embed.dtype)
+        token = mx.array([[y_val]], dtype=mx.uint32)
+        ids, q_rows = [], []
+        for _ in range(k):
+            residual = self.mtp(self.embed(token), residual, rows)
+            logits = self.logits(self.mtp.head(residual))[0, -1]
+            if eng.temp > 0:
+                # Sampled from the block's own distribution under the engine's
+                # filters; the verify's rejection test corrects q to the target's p.
+                scaled = eng._spec_scaled(logits)
+                q_rows.append(mx.softmax(scaled, axis=-1))
+                tid = mx.random.categorical(scaled, key=rng.split())
+            else:
+                tid = mx.argmax(logits)
+            ids.append(tid)
+            token = tid.reshape(1, 1).astype(mx.uint32)
+        # The drafted rows are not context: the verify writes the real ones.
+        for member in rows.caches:
+            member.offset -= k
+        return ids, q_rows
+
+    def reconcile(self, k, n_acc, y_val, draft, hid, fused):
+        pass
+
+    def after_inject(self, y_val, close_ids, hid2, fused2):
+        pass

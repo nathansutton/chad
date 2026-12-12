@@ -63,8 +63,9 @@ def _ids(layer):
     """The token ids resident in one KV layer of an `_engine` cache."""
     if not layer.offset:
         return []
-    keys, _ = layer.state
-    return [int(v) for v in keys[0, 0, :, 0].tolist()]
+    # The buffer carries spare rows past the live ones; what `state` returns besides
+    # the buffers differs between mlx-lm versions.
+    return [int(v) for v in layer.keys[0, 0, :layer.offset, 0].tolist()]
 
 
 def _ckpt_ids(path):
@@ -210,6 +211,7 @@ class _Engine:
         self.model_id = "chartok-test"
         self.effective_ctx = 24000
         self.reasoning_effort_default = None
+        self.reasoning_efforts = None
         self.cache_dir = None
         self._cached_ids = []
         self.tok = _CharTok()

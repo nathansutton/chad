@@ -27,28 +27,25 @@ classifiers = [
     "Topic :: Software Development :: Code Generators",
 ]
 dependencies = [
-    # Upper-bounded on purpose: chad's model loading rides on mlx-lm's qwen3_5/qwen3_5_moe
-    # loader (expert-weight stacking + vision-tower strip). A minor bump could refactor it
-    # and silently break the `uvx --from git+…` install path, which resolves fresh from
-    # PyPI and ignores uv.lock. Stay on the known-good 0.31 line; bump deliberately.
-    # Apple-only: no CPU/CUDA build exists. Platform-gated so `pip install chad-code`
-    # succeeds on Linux (e.g. a benchmark container) for the remote `--backend llama`
-    # path, which loads no MLX. On macOS the default in-process engine installs it as before.
-    # mlx 0.32.0: Metal command-buffer failures (incl. OOM) become catchable Python
-    # exceptions instead of a SIGABRT (ml-explore/mlx#3523) — engine._prefill/generate
-    # lean on that for the on-24GB recovery path. Perf re-gated
-    # on the bump: prefill/decode within noise of 0.31.2 on the shipped model.
-    # mlx 0.32.1: EXCLUDED — produces degenerate generations with chad's kernel stack
-    # (garbage think blocks, repetition loops, hallucinated tasks from the first token;
-    # A/B-confirmed 2026-08-23: same wheel, same prompt, sane on ==0.32.0, garbled on
-    # ==0.32.1). Point releases must be re-gated against the custom QSDPA/DFlash2/MMA
-    # kernels before widening this pin.
-    # mlx 0.32.2: re-gated and admitted — greedy output byte-identical to 0.32.0 on the
-    # shipped model, `chad prove` 4/4, full suite green, decode within noise (M4 Pro;
-    # independently on M5 Pro, #50). The range admits only gated releases; the upper
-    # bound moves when the next point release is gated, not before.
-    "mlx>=0.32.0,!=0.32.1,<=0.32.2; sys_platform == 'darwin'",
-    "mlx-lm>=0.31.3,<0.32; sys_platform == 'darwin'",
+    # Apple-only: no CPU/CUDA build is supported. Platform-gated so `pip install
+    # chad-code` succeeds on Linux (e.g. a benchmark container) for the remote
+    # `--backend llama` path, which loads no MLX. On macOS the default in-process
+    # engine installs it as before.
+    # mlx 0.32.3+: what mlx-lm's `qwen4_exp` (the Qwen4-35B-A3B graph) requires. The
+    # releases before it were each re-gated on a Mac against chad's 27B kernel stack
+    # (0.32.1 was excluded for garbled output); that stack does not run on this mlx-lm
+    # (see below), so the range is now the releases Qwen4 has been checked on: 0.32.5 on
+    # Linux CPU against llama.cpp. The upper bound moves when a release is checked.
+    "mlx>=0.32.3,<=0.32.5; sys_platform == 'darwin'",
+    # mlx-lm with `qwen4_exp`: on `main` since ml-explore/mlx-lm#1788 and #2112, not in
+    # a release yet (0.32.2 is the last). The specifier admits the first release that
+    # carries it; until then [tool.uv.sources] below pins the exact commit, so a clone
+    # and `uvx --from git+…` both resolve it. PyPI refuses a package whose dependency
+    # is a git URL, which is why the pin is a source and not written here.
+    # This mlx-lm moved every model into its own package (#2082): the modules chad
+    # patched for Qwen3.8-27B (qwen3_5's layers, models.base's attention) are gone, so
+    # the 27B loaders and kernels are refused at load (engine._load_weights).
+    "mlx-lm>=0.32.3.dev0,<0.33; sys_platform == 'darwin'",
     # mlx-lm requires transformers>=5.0, but 5.13.0 regressed AutoTokenizer.register:
     # it now does `key.__module__.startswith("transformers.")` with no hasattr guard, and
     # mlx-lm's tokenizer_utils passes the *string* "NewlineTokenizer" as config_class →
@@ -115,6 +112,11 @@ chad-bench = "chad.bench:main"
 [project.urls]
 Repository = "https://github.com/nathansutton/chad"
 Issues = "https://github.com/nathansutton/chad/issues"
+
+# mlx-lm's `qwen4_exp` is unreleased: pin the commit chad's loader was checked against
+# (`main` on 2026-12-12). Remove when a release >= 0.32.3 ships it.
+[tool.uv.sources]
+mlx-lm = { git = "https://github.com/ml-explore/mlx-lm", rev = "ba37bdb78c9990b248a22a3b9994eb30722ace08" }
 
 [dependency-groups]
 # types-pyyaml: skills.py imports yaml directly; mypy 1.x refuses to honor
@@ -203,8 +205,18 @@ ignore_errors = true
 # patches a module-level function, not a class method, so it needs no relaxation.)
 # mlx_qmm_mma patches the same way; engine's ignore sits on an mlx tree_flatten call
 # that is likewise Any on Linux.
-module = ["chad.mlx_fastpath", "chad.mlx_qmm_mma", "chad.engine"]
+# suffix_reuse assigns a quantized cache's tuple buffers, which mlx-lm annotates as None.
+module = ["chad.mlx_fastpath", "chad.mlx_qmm_mma", "chad.engine", "chad.suffix_reuse"]
 warn_unused_ignores = false
+
+[[tool.mypy.overrides]]
+# The Qwen3.8-27B kernels (decode fast path, DFlash2 drafter, quantized-KV attention)
+# patch mlx-lm classes and functions by name as mlx-lm 0.31 laid them out. The pinned
+# mlx-lm moved them (see the mlx-lm dependency note), so every such reference is an
+# attr-defined error on a Mac; the modules decline to install at runtime and are due
+# for removal with the 27B. Not held to the gate until then.
+module = ["chad.mlx_fastpath", "chad.mlx_dflash", "chad.mlx_qsdpa"]
+ignore_errors = true
 
 # anti-slop: the third lane of the gate, next to ruff (style/correctness) and mypy
 # (types). It rejects the evidence-discarding patterns a coding agent reaches for when a

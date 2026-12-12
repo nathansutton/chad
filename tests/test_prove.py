@@ -185,15 +185,18 @@ class _LoadedEngine:
 def _cached_host(tmp_path):
     """A host on an Apple Silicon Mac whose HF cache already holds the shipped model."""
     # A complete cache: the model check passes, no download. The shipped default is a hub
-    # GGUF, so "complete" is the file plus its drafter/tokenizer sidecar; a packed repo's
+    # GGUF, so "complete" is its two splits plus the tokenizer files; a packed repo's
     # single-file layout is here too so the check reads the same either way.
-    from chad import gguf_pack
+    from chad import gguf_pack, gguf_qwen4
     snapshot = tmp_path / "hf-snapshot"
-    (snapshot / "dflash").mkdir(parents=True)
+    (snapshot / "config.json").parent.mkdir(parents=True)
     (snapshot / "config.json").write_text("{}")
     (snapshot / "model.safetensors").write_text("x")
-    (snapshot / gguf_pack.hub_spec(cli._HF_MODEL)[1]).write_text("x")
-    for name in gguf_pack._SIDECAR_FILES:
+    first = gguf_pack.hub_spec(cli._HF_MODEL)[1]
+    names = [first, gguf_qwen4.table_path(first)]
+    names += [f"tokenizer-compat/{f}" for f in gguf_qwen4._TOKENIZER_FILES]
+    for name in names:
+        (snapshot / name).parent.mkdir(parents=True, exist_ok=True)
         (snapshot / name).write_text("{}")
 
     def cached_file(repo_id, filename):
