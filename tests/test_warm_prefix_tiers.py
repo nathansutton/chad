@@ -212,6 +212,7 @@ class _Engine:
         self.effective_ctx = 24000
         self.reasoning_effort_default = None
         self.reasoning_efforts = None
+        self.load_note = ""
         self.cache_dir = None
         self._cached_ids = []
         self.tok = _CharTok()

@@ -68,6 +68,7 @@ class ScriptedEngine:
         self._cached_ids = []          # kept for seam compatibility; never populated
         self.reasoning_effort_default = None
         self.reasoning_efforts = None
+        self.load_note = ""
         self.tok = _FakeTok()
 
     def generate(self, prompt_ids, max_tokens=2048, on_token=None, stop_texts=None,

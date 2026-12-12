@@ -260,9 +260,9 @@ def main(argv=None, *,
           f"({eng.kv_bytes_per_token:,.0f} B/tok) | prefill chunk {chunk_label}")
     # Which drafter the decode ran with, and what it bought: a default that silently
     # fell back to plain decode reads the same as one that drafted, otherwise.
-    if getattr(eng, "_mtp", False) and eng.mtp_num_draft > 0:
+    if eng._mtp and eng.mtp_num_draft > 0:
         drafter = f"MTP (depth {eng.mtp_num_draft})"
-    elif getattr(eng, "_dflash", None) is not None:
+    elif eng._dflash is not None:
         drafter = "DFlash"
     else:
         drafter = "none"
