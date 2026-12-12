@@ -224,7 +224,7 @@ def test_survivors_shorter_than_a_run_are_invisible():
 # -- re-rotation ------------------------------------------------------------------
 
 def _rope(scaling=None):
-    from mlx_lm.models.rope_utils import initialize_rope
+    from mlx_lm.layers.rope import initialize_rope
     return initialize_rope(64, base=1e7, traditional=False, scaling_config=scaling,
                            max_position_embeddings=262144)
 

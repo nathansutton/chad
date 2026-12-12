@@ -42,8 +42,8 @@ from typing import TYPE_CHECKING, Optional, Sequence, Union
 if TYPE_CHECKING:  # mlx is imported lazily inside the functions so the module loads on Linux
     import mlx.core as mx
     import mlx.nn as nn
+    from mlx_lm.layers.rope import YarnRoPE
     from mlx_lm.models.cache import KVCache, QuantizedKVCache, _BaseCache
-    from mlx_lm.models.rope_utils import YarnRoPE
     from typing_extensions import TypeIs
 
     AttnCache = Union[KVCache, QuantizedKVCache]
@@ -67,7 +67,7 @@ def is_quantized(cache: AttnCache) -> TypeIs[QuantizedKVCache]:
 def is_yarn(rope: Rope) -> TypeIs[YarnRoPE]:
     """True for the YaRN module, which rotates by its own frequencies and scales the
     rotary dims on the way in."""
-    from mlx_lm.models.rope_utils import YarnRoPE
+    from mlx_lm.layers.rope import YarnRoPE
 
     return isinstance(rope, YarnRoPE)
 
@@ -270,13 +270,17 @@ def append_rows(cache: AttnCache, rows: Rows) -> None:
 
 def _set_buffers(cache: AttnCache, keys: tuple[mx.array, ...],
                  values: tuple[mx.array, ...]) -> None:
-    """Install buffers that end exactly at the live rows, through the cache's own
-    `state` setter (a `KVCache` also takes its offset from the buffer length there,
-    which is the live count by construction)."""
+    """Install buffers that end exactly at the live rows. Set on the attributes, not
+    through `state`: what that property carries differs between mlx-lm versions (the
+    offset travels in it after 0.32.2), and the offset here is the buffer length by
+    construction."""
     if is_quantized(cache):
-        cache.state = (keys, values)
+        # SAFETY: mlx-lm annotates a quantized cache's buffers by their empty state
+        # (None); live, they are the (packed, scales, biases) tuples passed here.
+        cache.keys, cache.values = keys, values  # type: ignore[assignment]
     else:
-        cache.state = (keys[0], values[0])
+        cache.keys, cache.values = keys[0], values[0]
+    cache.offset = keys[0].shape[-2]
 
 
 def _cat(head: mx.array, tail: mx.array) -> mx.array:
