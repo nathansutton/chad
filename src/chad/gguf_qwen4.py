@@ -778,7 +778,9 @@ def install_fastpath(model: "nn.Module") -> bool:
                 return _inject(h, x, inject), c[0], c[1]
             layer._gdn_fast = mx.compile(gdn_body)
         else:
-            layer._pre_fast = mx.compile(lambda h, layer=layer: layer.attn_hyper_connection(h))
+            def pre_body(h, layer=layer):
+                return layer.attn_hyper_connection(h)
+            layer._pre_fast = mx.compile(pre_body)
             layer._inject_fast = mx.compile(_inject)
         layer.__class__ = _fast_layer_class(base)
     return True
