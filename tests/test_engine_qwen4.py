@@ -30,14 +30,22 @@ from chad.engine import Engine  # noqa: E402
 
 BUDGET = 32          # the indexer's token budget: sparse selection starts past it
 VOCAB = 96
-_KV = {"bits": None}  # the width `_engine` builds its caches at; set per test below
+# How `_engine` builds its caches, set per test below: the attention width, and
+# whether the cache carries the MTP block's entries (its pair and the held residual).
+_KV = {"bits": None, "mtp": False}
 
 
-@pytest.fixture(autouse=True, params=[None, 8], ids=["fp16", "q8"])
-def kv_bits(request):
-    _KV["bits"] = request.param
+@pytest.fixture(autouse=True, params=[(None, False), (8, False), (None, True), (8, True)],
+                ids=["fp16", "q8", "fp16-mtp", "q8-mtp"])
+def cache_kind(request):
+    _KV["bits"], _KV["mtp"] = request.param
     yield request.param
-    _KV["bits"] = None
+    _KV["bits"], _KV["mtp"] = None, False
+
+
+def _leaves() -> int:
+    """Row-per-token caches: two per attention layer, and the MTP block's two."""
+    return 6 if _KV["mtp"] else 4
 
 
 def _text_config() -> dict:
@@ -62,7 +70,7 @@ def tiny():
     mx.random.seed(0)
     model = qwen4_exp.Model(qwen4_exp.ModelArgs(model_type="qwen4_moe",
                                                 text_config=_text_config()))
-    gguf_qwen4.install_attention(model)
+    gguf_qwen4.install_mtp(model)        # also installs the quantized-cache attention
     model.eval()
     mx.eval(model.parameters())
     return model
@@ -85,6 +93,9 @@ def _engine(model, tmp_path=None) -> Engine:
     eng._is_moe = True
     eng._n_attn_heads = 4
     eng._qwen4 = True
+    eng._mtp = _KV["mtp"]
+    eng.mtp_num_draft = 3
+    eng._dflash_ladder = [1.0, 1.5, 1.9, 2.3, 2.7, 3.1, 3.5, 3.9]
     eng._reset_cache()
     return eng
 
@@ -109,22 +120,24 @@ def _fresh_logits(model, ids: list) -> np.ndarray:
 def test_the_cache_is_the_layout_the_rollback_is_written_for(tiny):
     eng = _engine(tiny)
     kinds = [type(c).__name__ for c in eng._cache]
-    assert kinds == ["ArraysCache"] * 3 + ["CacheList"] + ["ArraysCache"] * 3 + ["CacheList"]
+    layers = ["ArraysCache"] * 3 + ["CacheList"] + ["ArraysCache"] * 3 + ["CacheList"]
+    mtp = ["CacheList", "ArraysCache"] if _KV["mtp"] else []
+    assert kinds == layers + mtp
     assert [len(c.cache) for c in eng._cache if isinstance(c, cache_utils.ArraysCache)] \
-        == [4, 2, 2, 2, 4, 2]                  # a PLE layer adds two arrays
+        == [4, 2, 2, 2, 4, 2] + ([1] if _KV["mtp"] else [])   # a PLE layer adds two
     assert not eng._trimmable                  # the recurrent layers cannot trim
     assert eng._pld_hybrid                     # ...but the hybrid rollback applies
     leaves = eng._attention_leaves()
-    assert len(leaves) == 4                    # two per attention layer
+    assert len(leaves) == _leaves()
     first = "QuantizedKVCache" if _KV["bits"] else "KVCache"
-    assert [type(c).__name__ for c in leaves] == [first, "KVCache"] * 2
+    assert [type(c).__name__ for c in leaves] == [first, "KVCache"] * (_leaves() // 2)
 
 
 def test_prefill_in_chunks_matches_one_pass_past_the_indexer_budget(tiny):
     ids = _ids(4 * BUDGET, seed=1)
     eng = _engine(tiny)
     eng._prefill(ids[:-1], chunk=24)           # crosses the budget inside a chunk
-    assert [c.offset for c in eng._attention_leaves()] == [len(ids) - 1] * 4
+    assert [c.offset for c in eng._attention_leaves()] == [len(ids) - 1] * _leaves()
     got = _next_logits(eng, ids[-1])
     want = _fresh_logits(tiny, ids)
     assert np.allclose(got, want, atol=2e-4), np.abs(got - want).max()
@@ -151,7 +164,7 @@ def test_rewind_lands_on_the_state_a_fresh_prefill_reaches(tiny, snap_at, keep):
 
     common = eng._sync_to(target)
     assert common == keep and eng._cached_ids == target[:keep]
-    assert [c.offset for c in eng._attention_leaves()] == [keep] * 4
+    assert [c.offset for c in eng._attention_leaves()] == [keep] * _leaves()
     eng._prefill(target[keep:-1], chunk=16)
     got = _next_logits(eng, target[-1])
     want = _fresh_logits(tiny, target)
@@ -186,7 +199,7 @@ def test_a_failed_chunk_rolls_back_to_the_rows_before_it(tiny):
     assert snap is not None
     eng._prefill(_ids(20, seed=7), chunk=20)    # the chunk that "failed"
     eng._restore_cache_refs(snap)
-    assert [c.offset for c in eng._attention_leaves()] == [70] * 4
+    assert [c.offset for c in eng._attention_leaves()] == [70] * _leaves()
     eng._prefill(ids[70:-1], chunk=16)
     got = _next_logits(eng, ids[-1])
     want = _fresh_logits(tiny, ids)
@@ -203,7 +216,7 @@ def test_a_failed_chunk_without_a_snapshot_is_replayed(tiny):
     eng._prefill(_ids(20, seed=12), chunk=20)   # the chunk that "failed"
     assert eng._replay_after_oom(ids[40:60], chunk=8) == 20
     assert eng._cache is bound                  # rebuilt inside the list callers hold
-    assert [c.offset for c in eng._attention_leaves()] == [60] * 4
+    assert [c.offset for c in eng._attention_leaves()] == [60] * _leaves()
     eng._prefill(ids[60:-1], chunk=16)
     got = _next_logits(eng, ids[-1])
     want = _fresh_logits(tiny, ids)
@@ -217,7 +230,7 @@ def test_reserving_rows_grows_the_quantized_buffers_once(tiny):
     assert eng._reserve_kv(1000)
     quantized = [c for c in eng._attention_leaves()
                  if isinstance(c, cache_utils.QuantizedKVCache)]
-    assert len(quantized) == (2 if _KV["bits"] else 0)
+    assert len(quantized) == (_leaves() // 2 if _KV["bits"] else 0)
     for c in quantized:
         assert c.offset == 10 and c.keys[0].shape[-2] == 1024
 
@@ -252,7 +265,7 @@ def test_a_checkpoint_round_trips_the_pairs_and_the_ngram_context(tiny, tmp_path
     other = _engine(tiny, tmp_path)
     assert other._load_ckpt(path, ids[:-1])
     assert other._pld_hybrid and other._cached_ids == ids[:-1]
-    assert [c.offset for c in other._attention_leaves()] == [len(ids) - 1] * 4
+    assert [c.offset for c in other._attention_leaves()] == [len(ids) - 1] * _leaves()
     got = _next_logits(other, ids[-1])
     want = _next_logits(eng, ids[-1])
     assert np.allclose(got, want, atol=1e-5), np.abs(got - want).max()
@@ -261,21 +274,23 @@ def test_a_checkpoint_round_trips_the_pairs_and_the_ngram_context(tiny, tmp_path
 def test_kv_bytes_per_token_counts_both_members_of_each_pair(tiny):
     eng = _engine(tiny)
     measured = eng._measure_kv_bytes_per_token()
-    # The indexer pair, either way: 2 layers x 8 dims x raw and pooled, float32 here.
-    indexer = 2 * 8 * 2 * 4
+    pairs = _leaves() // 2                     # attention layers, and the MTP block
+    # The indexer pair, either way: 8 dims x raw and pooled, float32 here.
+    indexer = pairs * 8 * 2 * 4
     if _KV["bits"]:
-        # 2 layers x 2 kv heads x K and V, each row 64 one-byte values and one group's
-        # scale and bias (float32 here).
-        assert measured == 2 * 2 * 2 * (64 + 2 * 4) + indexer
+        # 2 kv heads x K and V, each row 64 one-byte values and one group's scale and
+        # bias (float32 here).
+        assert measured == pairs * 2 * 2 * (64 + 2 * 4) + indexer
         return
-    assert measured == 2 * 2 * 2 * 64 * 4 + indexer
-    assert gguf_qwen4.kv_bytes_per_token(_text_config()) == measured / 2   # fp16
+    assert measured == pairs * 2 * 2 * 64 * 4 + indexer
+    assert gguf_qwen4.kv_bytes_per_token(_text_config(), mtp=_KV["mtp"]) == measured / 2
 
 
 def test_the_estimate_counts_a_scale_and_bias_per_group():
     cfg = _text_config()
     fp16 = gguf_qwen4.kv_bytes_per_token(cfg)
     q8 = gguf_qwen4.kv_bytes_per_token(cfg, 8)
+    assert gguf_qwen4.kv_bytes_per_token(cfg, 8, mtp=True) == q8 * 3 / 2   # a third layer
     # Keys and values: 2 layers x 2 heads x 64 dims x K and V = 512 values; the indexer
     # pair is 2 layers x 8 dims x 2 x fp16 = 64 bytes either way.
     assert fp16 == 512 * 2 + 64
@@ -314,6 +329,7 @@ def _generating_engine(model, eos: list) -> Engine:
     eng.prompt_lookup = False
     eng.pld_wide = False
     eng._dflash = None
+    eng.dflash_adaptive = True
     eng._scr_last, eng._scr_s = (0, 0), 0.0
     return eng
 
@@ -334,7 +350,7 @@ def test_generate_leaves_one_cache_row_per_ledger_token(tiny, stop):
         _, stats = eng.generate(list(prompt), max_tokens=6)
         assert stats.generated_tokens <= 3
     rows = [c.offset for c in eng._attention_leaves()]
-    assert rows == [len(eng._cached_ids)] * 4, (rows, len(eng._cached_ids))
+    assert rows == [len(eng._cached_ids)] * _leaves(), (rows, len(eng._cached_ids))
 
     # The next turn extends the transcript: only the new tokens are read, and the
     # step after them matches a cache that read the whole transcript once.
@@ -364,7 +380,7 @@ def _stamped_dir(tmp_path, name: str = "pack"):
     return d, stamp
 
 
-def _unconverted(gguf_path, table, dtype):
+def _unconverted(gguf_path, table, dtype, mtp):
     """A skeleton with other weights: what a load from the copy starts from, so only
     the copy can make it compute what the saved model does."""
     mx.random.seed(99)
@@ -418,3 +434,118 @@ def test_writing_a_copy_removes_the_ones_no_load_can_reach(tiny, tmp_path):
     assert not (stale / gguf_qwen4._REPACK).exists()
     assert (stale / "config.json").is_file()
     assert (other / "weights.safetensors").is_file()
+
+
+# ------------------------------------------------------------- MTP drafting
+
+def _mtp_only():
+    if not _KV["mtp"]:
+        pytest.skip("drafting needs the MTP block's cache entries")
+
+
+def _plain_ids(model, prompt: list, n: int) -> list:
+    """What greedy decoding without a drafter emits: the reference every drafted run
+    has to reproduce."""
+    _KV["mtp"] = False
+    try:
+        eng = _generating_engine(model, eos=[7])
+        return list(eng.generate(list(prompt), max_tokens=n)[1].gen_ids)
+    finally:
+        _KV["mtp"] = True
+
+
+def _oracle(truth: list, right: list):
+    """A drafter whose proposals are the true continuation where `right[i]` (cycled
+    per drafted position) and a wrong token elsewhere, through the MTP drafter's own
+    bookkeeping: the block still runs and its rows are still written and trimmed."""
+    from chad.engine import _MTPDrafter
+
+    class Oracle(_MTPDrafter):
+        drafted = 0
+        emitted = 0          # tokens committed before this round's pending token
+
+        def propose(self, k, y_val, rng):
+            ids, q_rows = super().propose(k, y_val, rng)
+            at = len(self.eng._seen)        # the pending token is truth[at - 1]
+            out = []
+            for j in range(k):
+                good = right[Oracle.drafted % len(right)]
+                Oracle.drafted += 1
+                want = truth[at + j] if at + j < len(truth) else 7
+                out.append(mx.array(want if good else (want + 1) % VOCAB or 8))
+            return out, q_rows
+
+    return Oracle
+
+
+@pytest.mark.parametrize("right", [
+    [True],                          # every draft accepted: whole rounds commit
+    [False],                         # every draft rejected: a rollback every round
+    [True, True, False, True, False],   # partial accepts, the re-feed of a prefix
+])
+def test_drafted_decoding_emits_what_plain_decoding_does(tiny, right):
+    _mtp_only()
+    prompt = _ids(BUDGET + 5, seed=30)
+    truth = _plain_ids(tiny, prompt, 18)
+    eng = _generating_engine(tiny, eos=[7])
+    _, stats = eng._generate_spec(list(prompt), 18, None, None,
+                                  drafter_cls=_oracle(truth, right))
+    assert list(stats.gen_ids) == truth
+    assert stats.draft_proposed > 0
+    if all(right):
+        assert stats.draft_accepted == stats.draft_proposed
+        assert stats.forwards < len(truth)          # fewer forwards than tokens
+    elif not any(right):
+        assert stats.draft_accepted == 0
+    else:
+        assert 0 < stats.draft_accepted < stats.draft_proposed
+    rows = [c.offset for c in eng._attention_leaves()]
+    assert rows == [len(eng._cached_ids)] * _leaves(), (rows, len(eng._cached_ids))
+
+    # The block's rows and held residual are those of a cache that read the same
+    # tokens once: its next draft is the same.
+    def draft_logits(e):
+        mtp, inner = e.model.model.mtp, e.model.model
+        res = mtp(inner.embed_tokens(mx.array([[9]], dtype=mx.uint32)), e._cache[-1][0],
+                  e._cache[-2])
+        return np.asarray(e.model.lm_head(mtp.head(res))[0, -1].astype(mx.float32))
+
+    fresh = _engine(tiny)
+    fresh._prefill(eng._cached_ids, chunk=len(eng._cached_ids))
+    got, want = draft_logits(eng), draft_logits(fresh)
+    assert np.allclose(got, want, atol=2e-4), np.abs(got - want).max()
+
+
+def test_the_blocks_own_drafts_are_verified_like_any_other(tiny):
+    """The real drafter (random weights here, so it is nearly always wrong): greedy
+    output is still plain decoding's, and the policy stops paying for drafts."""
+    _mtp_only()
+    prompt = _ids(BUDGET + 5, seed=31)
+    truth = _plain_ids(tiny, prompt, 24)
+    eng = _generating_engine(tiny, eos=[7])
+    _, stats = eng.generate(list(prompt), max_tokens=24)
+    assert list(stats.gen_ids) == truth
+    assert stats.draft_proposed > 0
+    assert stats.draft_proposed < 3 * 24            # it did not draft the cap all turn
+
+
+def test_sampled_drafting_keeps_the_ledger(tiny):
+    _mtp_only()
+    prompt = _ids(BUDGET + 5, seed=32)
+    eng = _generating_engine(tiny, eos=[7])
+    eng.temp, eng.top_k, eng.top_p = 1.0, 20, 0.95
+    _, stats = eng.generate(list(prompt), max_tokens=16)
+    assert 0 < stats.generated_tokens <= 16
+    rows = [c.offset for c in eng._attention_leaves()]
+    assert rows == [len(eng._cached_ids)] * _leaves(), (rows, len(eng._cached_ids))
+
+
+def test_a_cache_without_the_blocks_entries_takes_mlx_lms_forward(tiny):
+    """The same model with a layers-only cache list (CHAD_NO_MTP at load builds one):
+    the stock forward, and no drafting."""
+    if _KV["mtp"]:
+        pytest.skip("the layers-only cache is the other half of the matrix")
+    eng = _generating_engine(tiny, eos=[7])
+    assert len(eng._cache) == len(tiny.layers)
+    _, stats = eng.generate(_ids(BUDGET + 5, seed=33), max_tokens=6)
+    assert stats.generated_tokens == 6 and stats.draft_proposed == 0

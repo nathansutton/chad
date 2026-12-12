@@ -80,7 +80,7 @@ def _env_float(name):
 # weights load: read lazily, the same typo is either a traceback or — inside the
 # governor's probe guard — a silent fall back to a window the box cannot hold.
 _STRICT_INTS = ("CHAD_MAX_CONTEXT", "CHAD_KV_BITS", "CHAD_KV_CACHE_MAX_GB",
-                "CHAD_CTX_LIMIT")
+                "CHAD_CTX_LIMIT", "CHAD_MTP_DRAFT")
 _STRICT_FLOATS = ("CHAD_CTX_SAFETY", "CHAD_CTX_SLOPE_FACTOR")
 
 

@@ -64,7 +64,9 @@ REASONING_EFFORT_DEFAULT: Optional[str] = None
 REASONING_EFFORTS = ("off", "low", "high", "xhigh")
 
 # Bump when what `materialize()` writes changes; it is part of the directory's name.
-_SCHEMA = 1
+_SCHEMA = 2
+# The config field counting the file's MTP blocks (0 or 1).
+CONFIG_MTP = "chad_mtp_blocks"
 # The config field that marks a directory `materialize()` built, holding the stamp.
 _CONFIG_FIELD = "chad_gguf_qwen4"
 
@@ -139,12 +141,13 @@ def file_size(config: dict) -> int:
     return int(config[_CONFIG_FIELD]["size"])
 
 
-def kv_bytes_per_token(text: dict, bits: int = 0) -> float:
+def kv_bytes_per_token(text: dict, bits: int = 0, mtp: bool = False) -> float:
     """What one context token adds to the cache, from a `text_config`: each attention
     layer's keys and values, and the indexer's key, stored twice (raw and pooled) in
     fp16. `bits` is the width of the keys and values: 0 for fp16, else that many bits
-    a value plus an fp16 scale and bias per group of 64."""
-    n_attn = sum(1 for t in text["layer_types"] if t == "full_attention")
+    a value plus an fp16 scale and bias per group of 64. `mtp` counts the MTP block,
+    one more attention layer with rows of its own."""
+    n_attn = sum(1 for t in text["layer_types"] if t == "full_attention") + (1 if mtp else 0)
     values = int(text["num_key_value_heads"]) * int(text["head_dim"]) * 2
     indexer = int(text["indexer_kv_heads"]) * int(text["indexer_head_dim"]) * 2
     attention = values * (bits / 8 + 4 / 64) if bits else values * 2
@@ -206,6 +209,7 @@ class Geometry:
     ple_multipliers: tuple[int, ...]
     ple_offsets: tuple[int, ...]
     ple_sizes: tuple[int, ...]
+    n_mtp: int = 0          # MTP (next-next-token) blocks after the decoder layers
 
 
 def _field(reader, key: str):
@@ -272,6 +276,7 @@ def read_geometry(reader) -> Geometry:
         ple_multipliers=tuple(int(x) for x in a("ple.layer_multipliers")),
         ple_offsets=tuple(int(x) for x in a("ple.head_offsets")),
         ple_sizes=tuple(int(x) for x in a("ple.head_vocab_sizes")),
+        n_mtp=n_mtp,
     )
 
 
@@ -401,11 +406,24 @@ _GLOBAL: dict[str, tuple[Part, ...]] = {
 }
 
 
+# The MTP block (`blk.<n_layers>`): a QSA layer's tensors, placed under MTP_PATH +
+# "block.", and these of its own.
+MTP_PATH = "model.mtp."
+_NEXTN: dict[str, tuple[Part, ...]] = {
+    "nextn.eh_proj.weight": (Part("eh_proj", "linear"),),
+    "nextn.enorm.weight": (Part("enorm", "vector"),),
+    "nextn.hnorm.weight": (Part("hnorm", "vector"),),
+    "nextn.hc_head_norm.weight": (Part("head.hc_norm", "vector"),),
+    "nextn.hc_head_down.weight": (Part("head.input_mix_weight_down", "linear"),),
+    "nextn.hc_head_up.weight": (Part("head.input_mix_weight_up", "linear"),),
+}
+
+
 def place(name: str, g: Geometry) -> Optional[tuple[Part, ...]]:
     """The parts GGUF tensor `name` fills, () for one `_convert` handles itself (the
-    indexer pair, the n-gram table), None for the MTP block's tensors. Raises on a
-    name this loader does not know: a dropped tensor would leave a randomly
-    initialized module in the model."""
+    indexer pair, the n-gram table), None for a block past the ones the header
+    counts. Raises on a name this loader does not know: a dropped tensor would leave
+    a randomly initialized module in the model."""
     if name in _GLOBAL:
         return _GLOBAL[name]
     if name == _PLE_TABLE:
@@ -413,13 +431,15 @@ def place(name: str, g: Geometry) -> Optional[tuple[Part, ...]]:
     parts = name.split(".", 2)
     if len(parts) == 3 and parts[0] == "blk" and parts[1].isdigit():
         layer = int(parts[1])
-        if layer >= g.n_layers:
+        if layer >= g.n_layers + min(g.n_mtp, 1):
             return None
         if parts[2] in _INDEXER:
             return ()
+        pre = f"model.layers.{layer}." if layer < g.n_layers else MTP_PATH + "block."
         roles = _LAYER.get(parts[2])
+        if roles is None and layer == g.n_layers:
+            pre, roles = MTP_PATH, _NEXTN.get(parts[2])
         if roles is not None:
-            pre = f"model.layers.{layer}."
             return tuple(Part(pre + r.path, r.kind, r.row_perm, r.col_gather, r.rows)
                          for r in roles)
     raise ValueError(f"unmapped GGUF tensor {name!r}")
@@ -709,8 +729,11 @@ def install_attention(model: "nn.Module") -> None:
     """Put `_attention_class()` in place of each attention layer's `self_attn`,
     sharing its parameters and settings."""
     cls = _attention_class()
-    for layer in model.model.layers:
-        if layer.layer_type != "full_attention":
+    layers = list(model.model.layers)
+    if "mtp" in model.model:
+        layers.append(model.model.mtp.block)
+    for layer in layers:
+        if layer.layer_type != "full_attention" or isinstance(layer.self_attn, cls):
             continue
         old = layer.self_attn
         new = dict.__new__(cls)
@@ -719,6 +742,113 @@ def install_attention(model: "nn.Module") -> None:
         # the parameter-tree update, not this.
         dict.update(new, old)
         layer.self_attn = new
+
+
+def _mtp_classes() -> tuple[type, type]:
+    """(MTP, DraftingModel): Qwen4's multi-token-prediction block, and mlx-lm's
+    Qwen4ExpModel that keeps the block's own cache in step.
+
+    The block is one more QSA layer, with a cache of its own over the whole context.
+    At position t it reads token t and the main model's hyper-connection residual
+    from position t-1 (the residual that predicted token t), and through its own head
+    and the shared output matrix predicts token t+1: one token further than the main
+    model has read. Fed its own residual and its own prediction it goes on to t+2 and
+    beyond, each step less sure. The graph is llama.cpp's `graph_mtp` (MIT).
+
+    `DraftingModel` takes a cache list with two more entries than layers: the block's
+    cache pair and a one-array cache holding the last position's residual. Every
+    forward then also writes the block's rows for the tokens it read, so prefill,
+    decode, a re-feed after a rollback and a checkpoint all leave the block's cache
+    describing the same tokens as the main one, and the engine's rollback treats the
+    held residual like any other recurrent state. Writing rows runs only the block's
+    key and value projections: nothing reads its output there."""
+    import mlx.core as mx
+    import mlx.nn as nn
+    from mlx_lm.layers.attention import create_attention_mask
+    from mlx_lm.layers.recurrent import create_ssm_mask
+    from mlx_lm.models.qwen4_exp import layers as q4
+    from mlx_lm.models.qwen4_exp.model import Qwen4ExpModel
+
+    class MTP(nn.Module):
+        def __init__(self, args):
+            super().__init__()
+            self.d, self.hc = args.hidden_size, args.hc_count
+            self.block = q4.DecoderLayer(args, layer_idx=args.layer_types.index("full_attention"))
+            self.block.ple = None
+            self.eh_proj = nn.Linear(2 * self.d, self.d, bias=False)
+            self.enorm = q4.RMSNorm(self.d, eps=args.rms_norm_eps)
+            self.hnorm = q4.RMSNorm(self.d * self.hc, group_size=self.d, eps=args.rms_norm_eps)
+            self.head = q4.GatedResidual(args, use_combine=False)
+
+        def __call__(self, embeddings, residual, cache):
+            """The block's residual `[B, S, hc * d]` for tokens with `embeddings`
+            `[B, S, d]`, each paired with the `residual` of the position before it;
+            appends their rows to `cache` (the block's pair)."""
+            B, S, _ = embeddings.shape
+            e = mx.broadcast_to(self.enorm(embeddings)[:, :, None], (B, S, self.hc, self.d))
+            h = self.hnorm(residual).reshape(B, S, self.hc, self.d)
+            x = self.eh_proj(mx.concatenate([e, h], axis=-1)).reshape(B, S, -1)
+            mask = create_attention_mask(x, cache=cache[0])
+            return self.block(x, mask=mask, conv_mask=None, cache=cache, ids=None)
+
+    class DraftingModel(Qwen4ExpModel):
+        def __call__(self, ids, cache=None, input_embeddings=None):
+            n = len(self.layers)
+            if cache is None or len(cache) == n:
+                return super().__call__(ids, cache, input_embeddings)
+            e = self.embed_tokens(ids) if input_embeddings is None else input_embeddings
+            mask = create_attention_mask(e, cache=cache[self.first_attention][0])
+            conv_mask = create_ssm_mask(e, cache=cache[self.first_linear])
+            h = mx.tile(e, (1, 1, self.hc))
+            for layer, c in zip(self.layers, cache[:n], strict=True):
+                h = layer(h, mask=mask, conv_mask=conv_mask, cache=c, ids=ids)
+            rows, held = cache[n], cache[n + 1]
+            before = held[0] if held[0] is not None \
+                else mx.zeros((h.shape[0], 1, h.shape[-1]), dtype=h.dtype)
+            self.mtp(e, mx.concatenate([before, h[:, :-1]], axis=1), rows)
+            # A copy: a slice would keep the whole chunk's residual alive.
+            held[0] = mx.contiguous(h[:, -1:])
+            # Nothing in this forward reads the block's rows: tie them to the output
+            # so they are computed with it and their graph does not grow.
+            return mx.depends(self.hyper_connection_mixer(h), mtp_cache_arrays(rows, held))
+
+    return MTP, DraftingModel
+
+
+def mtp_cache_arrays(rows, held) -> list:
+    """Every array of the MTP block's cache pair `rows` and of `held`."""
+    out = [held[0]] if held[0] is not None else []
+    for member in rows.caches:
+        for part in (member.keys, member.values):
+            if part is not None:
+                # A quantized member holds (packed, scales, biases): a tuple, or a
+                # list once a checkpoint has been loaded into it.
+                out.extend(part if isinstance(part, (tuple, list)) else [part])
+    return out
+
+
+def install_mtp(model: "nn.Module") -> None:
+    """Give `model` (mlx-lm's qwen4_exp Model) an MTP block at `model.model.mtp`,
+    with mlx-lm's default weights, and the forward that keeps its cache."""
+    MTP, DraftingModel = _mtp_classes()
+    old = model.model
+    new = dict.__new__(DraftingModel)
+    new.__dict__.update(old.__dict__)
+    dict.update(new, old)
+    new.mtp = MTP(model.args.text)
+    model.model = new
+    install_attention(model)
+
+
+def make_mtp_cache() -> list:
+    """The two cache entries a drafting model takes after its layers': the MTP
+    block's pair, and the held residual."""
+    from mlx_lm.models.cache import ArraysCache, CacheList, KVCache
+    return [CacheList(KVCache(), KVCache()), ArraysCache(1)]
+
+
+def has_mtp(model: "nn.Module") -> bool:
+    return "mtp" in model.model
 
 
 def _is_quantized_cache(cache) -> bool:
@@ -784,6 +914,7 @@ def materialize(gguf_path: str, cache_root: Optional[str] = None,
         # Generation stops on <|im_end|> and <|endoftext|>.
         "eos_token_id": [g.eos, g.ple_eos],
         "text_config": text_config(g),
+        CONFIG_MTP: g.n_mtp,
         _CONFIG_FIELD: stamp,
     }
     tmp = f"{cfg_path}.{os.getpid()}.tmp"
@@ -794,18 +925,20 @@ def materialize(gguf_path: str, cache_root: Optional[str] = None,
     return out
 
 
-def load_dir(model_path: str, config: Optional[dict] = None) -> "nn.Module":
-    """The model for a directory `materialize()` built: the engine's entry point."""
+def load_dir(model_path: str, config: Optional[dict] = None,
+             mtp: bool = True) -> "nn.Module":
+    """The model for a directory `materialize()` built: the engine's entry point.
+    `mtp=False` leaves the file's MTP block (the drafter) unloaded."""
     if config is None:
         with open(os.path.join(model_path, "config.json")) as f:
             config = json.load(f)
     if not is_pack(config):
         raise ValueError(f"{model_path} is not a Qwen4 GGUF model directory")
     stamp = config[_CONFIG_FIELD]
-    model = _load_repack(model_path, stamp)
+    model = _load_repack(model_path, stamp, mtp=mtp)
     if model is not None:
         return model
-    model, slots = _convert(stamp["file"], stamp["table"]["file"])
+    model, slots = _convert(stamp["file"], stamp["table"]["file"], mtp=mtp)
     _save_repack(model_path, model, slots, "bfloat16")
     return model
 
@@ -825,9 +958,10 @@ def repack_gb(gguf_path: str) -> float:
     return os.path.getsize(gguf_path) / 1e9
 
 
-def _skeleton(gguf_path: str, table: Optional[str], dtype):
-    """(model, geometry): mlx-lm's qwen4_exp for the file's header with the
-    memory-mapped n-gram table in place, every other weight still mlx-lm's default."""
+def _skeleton(gguf_path: str, table: Optional[str], dtype, mtp: bool = True):
+    """(model, geometry, reader): mlx-lm's qwen4_exp for the file's header with the
+    memory-mapped n-gram table in place, every other weight still mlx-lm's default.
+    With `mtp`, and an MTP block in the file, the model carries one."""
     import gguf
     import numpy as np
     from mlx_lm.models import qwen4_exp
@@ -839,6 +973,8 @@ def _skeleton(gguf_path: str, table: Optional[str], dtype):
     args = qwen4_exp.ModelArgs(model_type="qwen4_moe", text_config=text_config(g))
     model = qwen4_exp.Model(args)
     _, GGUFNGramTable = _module_classes()
+    if mtp and g.n_mtp:
+        install_mtp(model)
     install_attention(model)
     # The n-gram table replaces mlx-lm's module before anything evaluates its
     # (lazily initialized) 16 tables.
@@ -862,12 +998,14 @@ def _skeleton(gguf_path: str, table: Optional[str], dtype):
     return model, g, reader
 
 
-def _load_repack(model_path: str, stamp: dict,
-                 skeleton: Optional[Callable] = None) -> "Optional[nn.Module]":
+def _load_repack(model_path: str, stamp: dict, skeleton: Optional[Callable] = None,
+                 mtp: bool = True) -> "Optional[nn.Module]":
     """The model from the saved copy, or None when there is none, it is another
     version's, or it does not fit (the caller converts again and overwrites it).
-    `skeleton(gguf_path, table, dtype)` builds the model the copy fills; None means
-    `_skeleton`, from the stamped files."""
+    `skeleton(gguf_path, table, dtype, mtp)` builds the model the copy fills; None
+    means `_skeleton`, from the stamped files. A copy that holds the MTP block loads
+    without it when the model has none; one written without it does not fit a model
+    that has."""
     import mlx.core as mx
 
     path = os.path.join(model_path, _REPACK)
@@ -892,7 +1030,11 @@ def _load_repack(model_path: str, stamp: dict,
         return None
     GGUFSwitchLinear, _ = _module_classes()
     GGUFLinear, GGUFEmbedding = gguf_pack._module_classes()
-    model, _, _ = (skeleton or _skeleton)(stamp["file"], stamp["table"]["file"], dtype)
+    model, _, _ = (skeleton or _skeleton)(stamp["file"], stamp["table"]["file"], dtype, mtp)
+    if not has_mtp(model):
+        # Lazily loaded: arrays that are dropped here are never read from disk.
+        arrays = {k: v for k, v in arrays.items() if not k.startswith(MTP_PATH)}
+        slots = {k: v for k, v in slots.items() if not k.startswith(MTP_PATH)}
     try:
         for name, s in slots.items():
             w = arrays[name + ".weight"]
@@ -973,14 +1115,14 @@ def _prune_stale_repacks(root: str) -> None:
 
 
 def load(gguf_path: str, table: Optional[str] = None,
-         dtype: "Optional[mx.Dtype]" = None) -> "nn.Module":
+         dtype: "Optional[mx.Dtype]" = None, mtp: bool = True) -> "nn.Module":
     """mlx-lm's qwen4_exp model around a Qwen4 GGUF (first split) and its n-gram
     table (`table`, default: the second split beside it), converted from the file."""
-    return _convert(gguf_path, table, dtype)[0]
+    return _convert(gguf_path, table, dtype, mtp)[0]
 
 
 def _convert(gguf_path: str, table: Optional[str] = None,
-             dtype: "Optional[mx.Dtype]" = None,
+             dtype: "Optional[mx.Dtype]" = None, mtp: bool = True,
              ) -> "tuple[nn.Module, dict[str, gguf_pack.Slot]]":
     """The model built from the GGUF itself, and the modules it put in place of
     mlx-lm's (what a saved copy needs to build them again)."""
@@ -993,7 +1135,8 @@ def _convert(gguf_path: str, table: Optional[str] = None,
     from . import mlx_gguf
 
     dtype = dtype or mx.bfloat16
-    model, g, reader = _skeleton(gguf_path, table, dtype)
+    model, g, reader = _skeleton(gguf_path, table, dtype, mtp)
+    drafting = has_mtp(model)
     GGUFSwitchLinear, _ = _module_classes()
     GGUFLinear, GGUFEmbedding = gguf_pack._module_classes()
     slots: dict[str, gguf_pack.Slot] = {}
@@ -1009,6 +1152,9 @@ def _convert(gguf_path: str, table: Optional[str] = None,
     for t in reader.tensors:
         parts = place(t.name, g)
         if parts is None:
+            continue
+        if not drafting and (any(p.path.startswith(MTP_PATH) for p in parts)
+                             or t.name.startswith(f"blk.{g.n_layers}.")):
             continue
         if not parts:
             if t.name.endswith(_INDEXER):
@@ -1101,7 +1247,8 @@ def _convert(gguf_path: str, table: Optional[str] = None,
         if set(pair) != {"q_proj", "k_proj"}:
             raise ValueError(f"blk.{layer}: indexer projections {sorted(pair)}")
         qk = np.concatenate([pair["q_proj"], pair["k_proj"]], axis=0)
-        path = f"model.layers.{layer}.self_attn.indexer.index_qk_proj"
+        owner = f"model.layers.{layer}" if layer < g.n_layers else MTP_PATH + "block"
+        path = f"{owner}.self_attn.indexer.index_qk_proj"
         lin = nn.Linear(qk.shape[1], qk.shape[0], bias=False)
         lin.weight = mx.array(qk).astype(dtype)
         assign(path, lin)

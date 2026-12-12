@@ -491,6 +491,8 @@ and the difference matters when you are chasing a behaviour change:
   different prose. Read a kernel-knob output diff as noise unless the quality moves.
 
 ```bash
+CHAD_NO_MTP=1             chad  # Qwen4: decode serially, and leave the MTP block unloaded (~0.5 GB)
+CHAD_MTP_DRAFT=3          chad  # Qwen4: most tokens a round drafts (0..7; default 3)
 CHAD_NO_DFLASH=1          chad  # decode serially
 CHAD_DFLASH_DRAFT=7       chad  # verified-width cap per round (1..7; default the full block)
 CHAD_DFLASH_ADAPTIVE=0    chad  # verify the full block every round instead of the per-round schedule

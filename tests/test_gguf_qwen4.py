@@ -56,6 +56,19 @@ def test_every_tensor_of_the_real_file_places_and_mtp_is_skipped():
         assert gguf_qwen4.place(name, g) is not None
     for name in _LAYER_NAMES + _NEXTN:
         assert gguf_qwen4.place(f"blk.{g.n_layers}.{name}", g) is None
+    # With an MTP block in the header, the block after the layers is the drafter.
+    import dataclasses
+    drafting = dataclasses.replace(g, n_mtp=1)
+    mtp_paths = set()
+    for name in _LAYER_NAMES + _NEXTN:
+        parts = gguf_qwen4.place(f"blk.{g.n_layers}.{name}", drafting)
+        assert parts is not None, name
+        mtp_paths.update(p.path for p in parts)
+        assert gguf_qwen4.place(f"blk.{g.n_layers + 1}.{name}", drafting) is None
+    assert all(p.startswith("model.mtp.") for p in mtp_paths)
+    assert {"model.mtp.eh_proj", "model.mtp.enorm", "model.mtp.hnorm", "model.mtp.head.hc_norm",
+            "model.mtp.block.self_attn.q_proj", "model.mtp.block.mlp.switch_mlp.down_proj",
+            "model.mtp.block.attn_hyper_connection.input_mix_weight_down"} <= mtp_paths
     # Each merged tensor fills both of its halves.
     assert {"model.layers.2.linear_attn.in_proj_qkv", "model.layers.2.linear_attn.in_proj_z",
             "model.layers.2.linear_attn.in_proj_b",
@@ -191,8 +204,8 @@ def test_header_reads_back_and_the_mtp_block_is_not_a_layer(tmp_path):
     g = _geometry()
     path = _write_header_pair(tmp_path, g)
     import dataclasses
-    # Header floats are float32.
-    want = dataclasses.replace(g, rms_eps=float(np.float32(g.rms_eps)))
+    # Header floats are float32; the file's last block is its MTP block.
+    want = dataclasses.replace(g, rms_eps=float(np.float32(g.rms_eps)), n_mtp=1)
     assert gguf_qwen4.read_geometry(gguf.GGUFReader(path)) == want
     assert gguf_qwen4.is_qwen4_file(path)
 
