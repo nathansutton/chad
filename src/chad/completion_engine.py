@@ -151,6 +151,7 @@ class CompletionEngine:
         # the wall the server actually enforces; falls back to 32768 offline.
         self.reasoning_effort_default = None
         self.reasoning_efforts: Optional[tuple[str, ...]] = None
+        self.load_note = ""  # loading a tokenizer has nothing slow to report
         self.effective_ctx = effective_ctx
         # tokenizer_id points at the HF repo whose tokenizer matches the served GGUF's
         # vocab (the served model_id is usually a GGUF repo with no tokenizer files).

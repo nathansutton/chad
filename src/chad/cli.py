@@ -730,6 +730,26 @@ def model_load_guidance(model_id: str, err: Exception) -> list[str]:
     return lines
 
 
+def load_progress_writer(stream=None):
+    """An `Engine.load_progress` for a plain terminal: one status line rewritten in
+    place on a TTY (cleared when the load says it is done), one line per phase change
+    elsewhere, so a log shows the phases without a hundred percentage lines."""
+    out = stream or sys.stderr
+    tty = out.isatty()
+    last_phase = [""]
+
+    def write(note: str) -> None:
+        if tty:
+            out.write(f"\r  {note}\x1b[K" if note else "\r\x1b[K")
+        else:
+            phase = note.split(":")[0]
+            if note and phase != last_phase[0]:
+                out.write(f"  {note}\n")
+            last_phase[0] = phase
+        out.flush()
+    return write
+
+
 def _fail_model_load(model_id, err):
     """Turn a raw model-load traceback into problem / cause / fix and exit."""
     sys.stderr.write("\n" + "\n".join(model_load_guidance(model_id, err)) + "\n")
@@ -1129,6 +1149,7 @@ def _main(argv, host, load_backend, interrupt):
     if not background:
         if args.backend == "mlx":
             sys.stderr.write(f"loading {os.path.basename(model_id.rstrip('/'))} [{why}] ...\n")
+            eng.load_progress = load_progress_writer()
         try:
             load_s = eng.load()
         except KeyboardInterrupt:

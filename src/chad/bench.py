@@ -24,7 +24,7 @@ from typing import Callable
 
 # Reuse the exact model selection chad itself uses (RAM-aware default, local-dir-preferred,
 # HF fallback) so the benchmark measures the model you'd actually run.
-from .cli import _ensure_model, _env_int, _pick_model
+from .cli import _ensure_model, _env_int, _pick_model, load_progress_writer
 from .engine import Engine
 
 
@@ -41,7 +41,9 @@ def _bench_engine(model_id: str) -> Engine:
 
     `cache_dir=None` so the on-disk warm prefix can't pre-load and skew the *cold* prefill
     number; both benchmarks measure from a genuinely cold cache."""
-    return Engine(model_id=model_id, cache_dir=None, kv_bits=_env_int("CHAD_KV_BITS"))
+    eng = Engine(model_id=model_id, cache_dir=None, kv_bits=_env_int("CHAD_KV_BITS"))
+    eng.load_progress = load_progress_writer()
+    return eng
 
 # A chunk of plausible code/transcript text. We tile it to the requested token budget so
 # the prefill measurement runs over realistic content (not a single repeated token, which
@@ -256,12 +258,24 @@ def main(argv=None, *,
                    else f"adaptive (base {2048 if eng._is_moe else 512})")
     print(f"config                   kv cache {kv_label} "
           f"({eng.kv_bytes_per_token:,.0f} B/tok) | prefill chunk {chunk_label}")
+    # Which drafter the decode ran with, and what it bought: a default that silently
+    # fell back to plain decode reads the same as one that drafted, otherwise.
+    if eng._mtp and eng.mtp_num_draft > 0:
+        drafter = f"MTP (depth {eng.mtp_num_draft})"
+    elif eng._dflash is not None:
+        drafter = "DFlash"
+    else:
+        drafter = "none"
+    print(f"drafter                  {drafter}")
     print(f"model load               {load_s:6.1f} s")
     print("-" * w)
     print(f"1. prefill (cold)        {stats.prompt_tokens:6d} tok in {stats.prefill_s:6.2f} s"
           f"   ->  {prefill_tps:6.0f} tok/s")
     print(f"2. decode                {stats.generated_tokens:6d} tok in {stats.gen_s:6.2f} s"
           f"   ->  {decode_tps:6.1f} tok/s")
+    if stats.draft_proposed:
+        print(f"   drafted               {stats.draft_accepted}/{stats.draft_proposed} accepted "
+              f"({100 * stats.draft_accepted / stats.draft_proposed:.0f}%)")
     print(f"3. warm step             {wstats.prompt_tokens:6d} new tok prefilled "
           f"({wstats.cached_tokens} cached)")
     print(f"                         {wstats.prefill_s:6.2f} s of prefill for the follow-up turn")

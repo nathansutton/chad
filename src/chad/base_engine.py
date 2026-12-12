@@ -221,6 +221,9 @@ class BaseEngine(Protocol):
     # The `reasoning_effort` values the loaded model's template accepts, when its
     # loader knows them (Qwen4's raises on any other); None = unchecked.
     reasoning_efforts: Optional[tuple[str, ...]] = None
+    # What a slow load is doing right now (a first start's conversion), for the TUI's
+    # loading line; "" when there is nothing to add to "loading".
+    load_note: str = ""
 
     # --- generation ------------------------------------------------------
     def generate(

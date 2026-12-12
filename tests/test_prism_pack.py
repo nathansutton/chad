@@ -379,3 +379,21 @@ def test_quiet_tokenizer_load_drops_only_the_model_type_mismatch(caplog):
     assert msgs == ["some other transformers warning",
                     "You are using a model of type `prism_hadamard_qwen35` to "
                     "instantiate a model of type ``."]
+
+
+def test_quiet_tokenizer_load_takes_the_directory_model_type(caplog):
+    """A Qwen4 GGUF directory says `qwen4_moe`, which transformers also has no model
+    for: the same scope drops that warning when given the type, and only for it."""
+    import logging
+
+    logger = logging.getLogger("transformers.configuration_utils")
+    mismatch = ("You are using a model of type `qwen4_moe` to instantiate a model of "
+                "type ``.")
+    with caplog.at_level(logging.WARNING, logger="transformers.configuration_utils"):
+        with prism_pack.quiet_tokenizer_load("qwen4_moe"):
+            logger.warning(mismatch)
+            logger.warning("You are using a model of type `qwen4_moe_text` to "
+                           "instantiate a model of type ``.")
+    msgs = [r.getMessage() for r in caplog.records]
+    assert msgs == ["You are using a model of type `qwen4_moe_text` to instantiate a "
+                    "model of type ``."]
