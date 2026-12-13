@@ -20,7 +20,7 @@ The first run asks, then downloads the model once (~27 GB; it needs ~44 GB free 
 
 ![chad fixing a failing test end to end: reason, read, edit, run pytest, confirm green, all on a local model](https://raw.githubusercontent.com/nathansutton/chad/main/docs/demo.gif)
 
-> Real session, unedited.
+> Real session with the shipped model, recorded on Linux ([how](https://github.com/nathansutton/chad/blob/main/docs/demo_linux.sh)); startup notices only Linux prints are hidden.
 
 ## Why chad
 
@@ -41,8 +41,8 @@ You do not have an Apple Silicon with 24 GB RAM.  You want to pick your local mo
 
 - [Installing & using chad](https://github.com/nathansutton/chad/blob/main/docs/usage.md) covers install, extras and upgrades, the
   terminal UI, and the command-line flags.
-- [Throughput & performance](https://github.com/nathansutton/chad/blob/main/docs/benchmarks.md) has every number above, the stock-engine
-  comparison, the model, and how to reproduce them with `chad-bench`.
+- [Throughput & performance](https://github.com/nathansutton/chad/blob/main/docs/benchmarks.md) has every number above, the model,
+  and how to reproduce them with `chad-bench`.
 - [Design](https://github.com/nathansutton/chad/blob/main/docs/design.md) is the argument: why the agent owns the engine, why there are
   five tools, and what 1.x got wrong.
 - [Architecture](https://github.com/nathansutton/chad/blob/main/docs/architecture.md) is the module map, the session file format and the

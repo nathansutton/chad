@@ -21,6 +21,11 @@ real coding turns, reporting tok/s with the share of drafts accepted.
   65536), `CHAD_QWEN4_DENSE_EXPERTS`. The `CHAD_DFLASH_*`, `CHAD_*QSDPA*` and
   `CHAD_*QMM*` switches are the 27B's and do nothing on Qwen4.
 - `CHAD_REASONING_EFFORT` takes `off`, `low`, `high` or `xhigh` on this model.
+- The reasoning view no longer prints tool-call XML. Qwen4 often writes its tool call
+  inside an unclosed `<think>`; the call ran, but its `<function=…>` text showed in grey.
+- The stock-engine comparison (`benchmarks/stock/`, and its table in
+  `docs/benchmarks.md`) is gone. It measured the 27B against llama.cpp; Qwen4 has no
+  like-for-like run yet, so the docs quote no numbers against another engine.
 
 ## [2.5.0] — 2026-10-31
 
@@ -258,7 +263,7 @@ formats, bit-exact to llama.cpp, MIT port credited in `NOTICE`).
   `--model` takes any Unsloth file of this model, as a local `.gguf` path or
   `owner/repo/file.gguf`: `UD-IQ3_XXS` (10.9 GB) gets ~138k and passed 8 of 9.
   The ternary and affine packs still load.
-- **Serial decode is ~12 tok/s, level with llama.cpp on the same file; drafted, ~46.**
+- **Serial decode is ~12 tok/s; drafted, ~46.**
   The affine repacks decoded faster serially (18-21 tok/s) and lost on the tasks. A real
   agent session decodes at a ~21 tok/s median.
 - **First start ~75 s, later starts ~9 s.** The first load saves its converted arrays
@@ -275,7 +280,7 @@ formats, bit-exact to llama.cpp, MIT port credited in `NOTICE`).
   longer ran, and two one-off scripts are gone. The grid, with every row it recorded, is
   at the tag `archive/matrix-nine-harnesses` and `benchmarks/matrix/README.md` points
   there; the unmerged SWE-bench kit is at `archive/149-swebench-kit`. The engine
-  instruments (`benchmarks/stock`, `spec_decode.py`, `verify_ladder.py`) stay.
+  instruments (`spec_decode.py`, `verify_ladder.py`) stay.
 - **Run data is published, not committed.** `publish.py` bundles a run with its local
   paths rewritten and uploads only when asked; `fetch.py` brings one back and checks it
   against the sha256 in `benchmarks/polyglot/RUNS.md`. A test fails if run output is ever
@@ -433,9 +438,8 @@ dropped by the catch-all, leaving the run decoding with no drafter and nothing s
 **Not user-visible**: one `make gate` target that CONTRIBUTING, RELEASING and CI all run;
 `uv run pytest -q` is model-free by default (`CHAD_MODEL_TESTS=1` opts into the tier that
 downloads a proxy model); mypy is green on Apple Silicon and runs there in CI; a
-plain-language pass over the README and docs; a llama.cpp DFlash2 arm and three more
-measured nights in `benchmarks/`; and new tests for the CLI mode matrix, the `run_turn`
-exit branches and per-test session isolation. Since then: anti-slop runs as the gate's
+plain-language pass over the README and docs; measured nights in `benchmarks/`; and new
+tests for the CLI mode matrix, the `run_turn` exit branches and per-test session isolation. Since then: anti-slop runs as the gate's
 fourth lane; every CI action is pinned to a commit, Dependabot skips mlx patch bumps, and
 Python 3.14 joins the test matrix; and `AGENTS.md` carries a routing table and a
 per-module architecture map.
@@ -549,11 +553,6 @@ and lands a block-speculative decoder that roughly triples single-stream decode.
   system chad is — a 24 GB laptop with the model in-process. The containerised harness
   stays in `benchmarks/tb2/` as maintainer tooling for *paired* A/B runs, with no
   published number.
-- **What replaces it is a stock-engine comparison on the same weights and the same Mac**
-  (`benchmarks/stock/`): llama.cpp and Ollama on Unsloth's `UD-Q3_K_XL` GGUF against chad
-  serial and chad default, each measured with its own benchmark. Serial decode lands in
-  the same place on every engine — the bandwidth wall — and the DFlash2 drafter is the
-  gap. The README leads with that table.
 - **The README is rewritten around the two things chad is for**: a Claude-Code-shaped
   developer experience for one scoped task at a time, and a 24 GB MacBook Pro as the whole
   machine. The engineering budget went to tokens per second and to context frugality;

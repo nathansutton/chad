@@ -135,9 +135,21 @@ def _safe_cut(text: str) -> str:
     return text
 
 
+def _drop_tool_syntax(s: str) -> str:
+    """`s` without its tool calls: closed blocks removed, and one still being written
+    hidden from its opener on."""
+    s = re.sub(r"<tool_call>.*?</tool_call>", "", s, flags=re.DOTALL)
+    s = re.sub(r"<function=.*?</function>", "", s, flags=re.DOTALL)
+    for opener in _TOOL_OPENERS:
+        i = s.find(opener)
+        if i != -1:
+            s = s[:i]
+    return s
+
+
 def _split_view(raw: str, final: bool, started_in_think: bool = False):
     """Return (prose, think) for the raw text so far. Reasoning becomes think text;
-    tool-call syntax is dropped from prose entirely.
+    tool-call syntax is dropped from both.
 
     With thinking enabled the chat template opens <think> in the prompt, so the
     stream starts inside reasoning and only emits the closing </think> — there is
@@ -148,7 +160,8 @@ def _split_view(raw: str, final: bool, started_in_think: bool = False):
     if started_in_think:
         close = s.find("</think>")
         if close == -1:  # still inside the opening reasoning block
-            return "", (s if final else _safe_cut(s))
+            think = _drop_tool_syntax(s)
+            return "", (think if final else _safe_cut(think))
         think_parts.append(s[:close])
         s = s[close + len("</think>"):]
     def take_think(m: "re.Match[str]") -> str:
@@ -159,15 +172,10 @@ def _split_view(raw: str, final: bool, started_in_think: bool = False):
         pre, _, post = s.partition("<think>")
         think_parts.append(post)
         s = pre
-    think = "".join(think_parts)
-
-    s = re.sub(r"<tool_call>.*?</tool_call>", "", s, flags=re.DOTALL)
-    s = re.sub(r"<function=.*?</function>", "", s, flags=re.DOTALL)
-    for opener in _TOOL_OPENERS:  # a tool call still being written: hide from its start
-        i = s.find(opener)
-        if i != -1:
-            s = s[:i]
-    prose = s
+    # Qwen4 often never closes the template's <think> and writes its tool call inside
+    # it; the parser runs that call, so the reasoning view hides it like prose does.
+    think = _drop_tool_syntax("".join(think_parts))
+    prose = _drop_tool_syntax(s)
     if not final:
         prose, think = _safe_cut(prose), _safe_cut(think)
     return prose, think
