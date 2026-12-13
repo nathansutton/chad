@@ -16,15 +16,15 @@ broken" from "the model struggled with my task" in about a minute.
 | Long `<think>` before every action | reasoning is on by default and is ~65% of what the model generates | `--no-think` for well-scoped work. A block past 2048 tokens is already force-closed and the step continues (`CHAD_THINK_CEILING`, lower it to trim more); `--think-budget 1500` is the blunter version that ends the step ([turn budgets](configuration.md#turn-budgets--think-cap)) |
 | A turn burns minutes without landing an edit | runaway turn | the governor ends it once its token budget is spent; before that, ctrl-c and re-scope the ask smaller |
 | The same `sed -n` / `rg` over and over | the loop guard will abort the turn; the ask is probably too vague | a smaller, concrete task; name the file |
-| First turn in a **new** project takes over a minute | the system+tools prefix is built once per distinct prompt, then cached on disk | expected once; the banner's `[warm start: …]` line says which turn you are having ([benchmarks](benchmarks.md#the-second-session-in-a-project-starts-warm)) |
+| First turn in a **new** project takes over a minute | the system+tools prefix is built once per distinct prompt, then cached on disk | expected once; the banner's `[warm start: …]` line says which turn you are having ([benchmarks](benchmarks.md#the-agentic-loop-win-read-the-new-tokens-not-the-transcript)) |
 | First token slow after `/compact` | compaction re-reads what it inserted; the status line shows an advancing % | expected ([design](design.md#the-cache-only-appends)) |
 
 ## Memory
 
 | You see | What's happening | Reach for |
 |---|---|---|
-| Mac swap-storming with other apps open | ~14 GB of weights and drafter plus a ~2 GB prefill transient plus your apps exceed free RAM | close apps, or lower `CHAD_CTX_SAFETY` to buy headroom from the context window ([context window](configuration.md#context-window-agentic-coding-needs-room)) |
-| The banner reports less context than 262k | the governor sizes the window from live free memory; 24 GB lands around ~74k | nothing: the banner states what you got. `--model` an `UD-IQ3_XXS` GGUF for ~138k |
+| Mac swap-storming with other apps open | ~15 GB of weights plus the prefill transient plus your apps exceed free RAM | close apps, or lower `CHAD_CTX_SAFETY` to buy headroom from the context window ([context window](configuration.md#context-window-agentic-coding-needs-room)) |
+| The banner reports less context than the model's native window | the governor sizes the window from live free memory | nothing: the banner states what you got. A smaller quant (`--model unsloth/Qwen4-35B-A3B-GGUF/UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf`) leaves ~3 GB more for it |
 | chad vanishes mid-turn with no traceback | an MLX Metal abort under memory pressure, below Python | close memory-heavy apps and re-run; lower `CHAD_CTX_SAFETY` or `--model` a smaller quant. The crash report lands in `~/Library/Logs/DiagnosticReports/` and is worth attaching to a bug |
 | Disk full of old model weights | the Hugging Face cache keeps every revision | `hf cache ls` / `hf cache rm` |
 | `~/.cache/chad/kv` filling up | one KV checkpoint per project, plus one per cleanly quit session | self-evicts at 8 GB; lower it with `CHAD_KV_CACHE_MAX_GB` |

@@ -4,6 +4,24 @@ Notable, user-visible changes.
 
 ## [Unreleased]
 
+**The model is Qwen4-35B-A3B: a new download.** chad's one model is now Unsloth's
+`UD-IQ2_M` GGUF of Qwen4-35B-A3B, read natively like the 27B before it. The first run
+downloads ~27 GB (the model, 15.1 GB, and its n-gram table, 11.5 GB, which stays on disk
+and is memory-mapped) and writes a ~15 GB converted copy, so it wants about 44 GB free.
+There is no drafter sidecar: the model's own multi-token-prediction block drafts.
+
+On an M4 Pro with 24 GB, `chad bench` reads a 5,000-token prompt at ~415 tok/s (the 27B
+read at ~104) and decodes at over 100 tok/s (the 27B at 46), against 38 with drafting
+off. The bench's text drafts almost perfectly; `chad bench --replay` is new and decodes
+real coding turns, reporting tok/s with the share of drafts accepted.
+
+- **Qwen3.8-27B no longer loads.** Its kernels were not ported to the mlx-lm Qwen4 needs.
+  A 27B GGUF or pack is refused with a message that names `uvx chad-code==2.5.0`.
+- New switches: `CHAD_NO_MTP`, `CHAD_MTP_DRAFT` (default 7), `CHAD_MTP_HEAD` (default
+  65536), `CHAD_QWEN4_DENSE_EXPERTS`. The `CHAD_DFLASH_*`, `CHAD_*QSDPA*` and
+  `CHAD_*QMM*` switches are the 27B's and do nothing on Qwen4.
+- `CHAD_REASONING_EFFORT` takes `off`, `low`, `high` or `xhigh` on this model.
+
 ## [2.5.0] — 2026-10-31
 
 The model is unchanged: no re-download.

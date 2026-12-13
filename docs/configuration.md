@@ -201,31 +201,27 @@ with a suggestion, not sent to the model.
 
 ## Context window (agentic coding needs room)
 
-chad uses the model's full native window, 262k on the shipped model, and lets the
-RAM-aware governor decide how much of it this machine can spend. The KV cache grows
-lazily, so a large window costs nothing until tokens fill it, and it is quantized to
-8-bit by default, which halves the footprint and is faster than fp16 at long context
-because the fused attention kernel is written for it.
+chad lets the RAM-aware governor decide how much of the model's window this machine can
+spend. The KV cache grows lazily, so a large window costs nothing until tokens fill it,
+and it is quantized to 8-bit by default, which cuts the footprint by about 40%.
 
-Qwen3.8-27B is a hybrid: 48 of its 64 layers carry a fixed-size recurrent state, so only
-the 16 attention layers grow with context, at **34,816 bytes per token** (a pure-attention
-transformer of the same shape would spend ~4× that):
+Qwen4-35B-A3B is a hybrid: 30 of its 40 layers carry a fixed-size recurrent state, so only
+the 10 attention layers and the drafting block grow with context, at about **17 KB per
+token**. Its attention is sparse as well: past 2,048 tokens a step reads only the rows an
+indexer picks, so a step's cost does not grow with the cache.
 
-| Context | KV cache (8-bit) | |
-|---|---|---|
-| 32k | 1.1 GB | |
-| ~74k | 2.6 GB | where a 24 GB Mac lands on the shipped `UD-Q3_K_XL` |
-| 128k | 4.6 GB | |
-| ~138k | 4.8 GB | where it lands on `UD-IQ3_XXS` (`--model`) |
-| 262k | 9.1 GB | native; unreachable on 24 GB |
+| Context | KV cache (8-bit) |
+|---|---|
+| 32k | 0.6 GB |
+| 64k | 1.1 GB |
+| 128k | 2.3 GB |
+| 262k | 4.5 GB |
 
-The compaction threshold is sized from the live Metal budget minus the resident weights,
-a headroom band and the prefill transient (flat at ~2 GB on the default cache, ~4.3 GB on
-fp16), then capped at the window. On 24 GB the weights (13.2 GB), drafter (1.2 GB) and
-transient spend ~86% of the budget before the first cached token, which is why it lands
-near ~74k. The banner states the window you actually got, and says when the governor
-bound it: `74k of 262k context`. The threshold also respects host free memory (pressure
-from Docker or other apps the Metal budget cannot see) and is re-checked between turns.
+The compaction threshold is sized from the live Metal budget minus the resident weights
+(~15 GB), a headroom band and the prefill transient, then capped at the window. The
+banner states the window you actually got, and says when the governor bound it. The
+threshold also respects host free memory (pressure from Docker or other apps the Metal
+budget cannot see) and is re-checked between turns.
 
 At load the engine wires the Metal working set and caps the allocator slightly below it,
 so a transient spike back-pressures instead of becoming a jetsam kill; a Metal OOM inside
@@ -233,21 +229,20 @@ a prefill chunk halves the chunk and retries.
 
 ```bash
 CHAD_MAX_CONTEXT=131072   chad  # cap the window; for an arbitrary --model, YaRN-extends past native
-CHAD_KV_BITS=0            chad  # fp16 KV cache (roughly doubles the table above)
+CHAD_KV_BITS=0            chad  # fp16 KV cache (the table above grows by about 60%)
 CHAD_CTX_LIMIT=28000      chad  # force the compaction threshold (overrides the governor)
 CHAD_CTX_SAFETY=0.95      chad  # fraction of the Metal budget the sizing may spend (default 0.975)
 CHAD_CTX_SLOPE_FACTOR=1.5 chad  # A/B: per-token cost multiplier for the sizing (default 1.0)
 CHAD_KV_CACHE_MAX_GB=4    chad  # disk budget for KV checkpoints (default 8; 0 = unlimited)
 CHAD_PREFILL_CHUNK=1024   chad  # fixed prefill chunk (default adaptive: 512, decaying to 256 under pressure)
 CHAD_NO_MEMORY_CLAMP=1    chad  # A/B: skip the Metal allocator clamps
-CHAD_NO_QSDPA=1           chad  # debug: quantized cache without the fused kernel (the old slow path)
+CHAD_NO_QSDPA=1           chad  # 27B only. Debug: quantized cache without the fused kernel
 ```
 
 `CHAD_CTX_SAFETY` is the one headroom lever: lower it if you run memory-hungry apps
 beside chad. `CHAD_KV_CACHE_MAX_GB` is the only one that spends disk: `~/.cache/chad/kv`
-holds one warm-prefix checkpoint per distinct system prompt (a ~51 MB floor each, from
-the recurrent state) plus the whole-session checkpoints a quit writes (~35 KB per token
-of conversation plus 150 MB), LRU-evicted down to the budget after each write.
+holds one warm-prefix checkpoint per distinct system prompt plus the whole-session
+checkpoints a quit writes, LRU-evicted down to the budget after each write.
 
 ## Advanced (env vars)
 
@@ -259,39 +254,48 @@ budget knobs say once on stderr when a value is ignored.
 
 ### The model
 
-chad ships one: Qwen3.8-27B (a dense `qwen3_5` hybrid, 64 layers, 262k native context) as
-Unsloth's [`UD-Q3_K_XL`][model] GGUF, ~13.2 GB resident. chad reads the GGUF natively: the
-llama.cpp blocks load unchanged and chad's Metal kernels decode them, bit-exact to
-llama.cpp's dequantizers. [Design](design.md#the-weights) explains why.
+chad ships one: Qwen4-35B-A3B as Unsloth's [`UD-IQ2_M`][model] GGUF. It is a
+mixture-of-experts hybrid: 40 layers (30 recurrent, 10 sparse-attention), 256 experts a
+layer of which a token uses 8 and one shared expert, so about 3B of its 35B parameters
+are read per token. chad reads the GGUF natively: the llama.cpp blocks load unchanged and
+chad's Metal kernels decode them. [Design](design.md#the-weights) explains why.
 
-The tokenizer, chat template and 4-bit DFlash2 drafter come from a 1.2 GB sidecar,
-[`nathansutton/Qwen3.8-27B-DFlash2-MLX`][sidecar], which holds no target weights. Its
-template renders `reasoning_effort=medium`. The first start converts the GGUF into MLX
-arrays (same blocks, same bytes) under `~/.cache/chad/gguf/`: ~13 GB more disk, ~75 s
-once, ~9 s every start after. A new upstream revision gets a fresh directory and the
-stale one is deleted.
+The download is two files and a tokenizer, ~27 GB:
+
+- the model, 15.1 GB, which is what sits in memory;
+- the model's n-gram table, 11.5 GB, the same file for every quant. It is never loaded:
+  chad memory-maps it and reads the 16 rows a token hashes to, so it costs page cache
+  and not GPU memory;
+- the tokenizer and chat template, from [`Qwen/Qwen4-35B-A3B`][qwen] (`tokenizer-compat`).
+
+There is no drafter to download: the multi-token-prediction block that drafts is the last
+block of the GGUF. The first start converts the model into MLX arrays (same blocks, same
+bytes) under `~/.cache/chad/gguf/`, ~15 GB more disk, and shows its progress; later starts
+read that copy. A new upstream revision gets a fresh directory and the stale one is
+deleted.
 
 `--model` (or `CHAD_MODEL`; the flag wins) takes `auto`, a Hugging Face repo id, a local
 model dir, or a GGUF as a `.gguf` path or `owner/repo/file.gguf`. There are no size
-shorthands. Other weights run through the same engine and lose speed, not correctness:
-the drafter, the fused attention, the fast path and the governor's per-token cost each
-decline to install or fall back to a stock path. The other Unsloth files of this model
-have been measured, as has an MLX repack of the default's bit map:
+shorthands. A local Qwen4 GGUF needs its `-00002-of-00002` split beside it. Any other
+mlx-lm model directory loads through mlx-lm's stock path, without the drafter or the
+compiled decode step. Unsloth's other files of this model load the same way as the
+default; none has been measured for quality or speed:
 
-| weights | resident | window, 24 GB | [polyglot][runs], 3 tasks × 3 |
-|---|---|---|---|
-| `UD-Q3_K_XL` GGUF (default) | 13.2 GB | ~74k | 9/9 |
-| `UD-IQ3_XXS` GGUF | 10.9 GB | ~138k | 8/9 |
-| [affine 3-bit repack][q3] | 12.3 GB | — | 6/9 |
+| weights | model file |
+|---|---|
+| `UD-IQ2_XXS` | 11.9 GB |
+| `UD-IQ2_XS` | 13.0 GB |
+| `UD-IQ2_S` | 14.0 GB |
+| `UD-IQ2_M` (default) | 15.1 GB |
+| `UD-Q4_K_XL` | 24.7 GB, more than a 24 GB Mac holds |
 
-The affine repack is chad's MLX quantization using the bit map of Unsloth's file, not its
-recipe; the table is why it lost. Every run is in the public
-[dataset of eval runs](https://huggingface.co/datasets/nathansutton/chad-polyglot-runs).
+**Qwen3.8-27B, the model through chad 2.5.0, no longer loads.** Qwen4 needs an mlx-lm
+whose package layout the 27B's kernels were not ported to, so a 27B GGUF or pack is
+refused with a message that names chad 2.5.0, the release to use for it. The knobs below
+that name DFlash, QSDPA or QMM are that model's and do nothing on Qwen4.
 
-[model]: https://huggingface.co/unsloth/Qwen3.8-27B-GGUF
-[sidecar]: https://huggingface.co/nathansutton/Qwen3.8-27B-DFlash2-MLX
-[q3]: https://huggingface.co/nathansutton/Qwen3.8-27B-UD-Q3_K_XL-DFlash2-MLX
-[runs]: ../benchmarks/polyglot/RUNS.md
+[model]: https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF
+[qwen]: https://huggingface.co/Qwen/Qwen4-35B-A3B
 
 **chad targets 24 GB Apple Silicon and nothing smaller.** On a smaller box it warns once
 and runs anyway, with the window shrunk toward its floor.
@@ -352,7 +356,8 @@ CHAD_REASONING_EFFORT=low chad  # xhigh | medium | low, passed to the chat templ
   1.5, the model spent 45 steps exploring, landed zero edits, and emitted corrupted tool
   arguments.
 - `CHAD_REASONING_EFFORT` is a template-level request on checkpoints whose template
-  accepts one (Qwen3.8); unset, the argument is not passed at all. It is distinct from the
+  accepts one. Qwen4's takes `off`, `low`, `high` or `xhigh` (its own default is high; any
+  other value is dropped with one warning); unset, the argument is not passed at all. It is distinct from the
   harness-level [think-cap](#turn-budgets--think-cap), which force-closes a `<think>` the
   model has already started.
 
@@ -512,7 +517,16 @@ CHAD_NO_QMM_MMA=1         chad  # stock quantized_matmul at every verify width
 CHAD_QMM_MMA_RECAL=1      chad  # re-probe the small-M matmul kernel on this machine (after an mlx upgrade)
 ```
 
-- **DFlash2** (`mlx_dflash.py`): a 1.9B drafter, an MLX port of
+- **MTP drafting** (`gguf_qwen4.py`): Qwen4's own multi-token-prediction block proposes up
+  to `CHAD_MTP_DRAFT` tokens a round, and one batched forward of the main model verifies
+  them by exact rejection sampling, so output is distributed as plain decoding at any
+  temperature. A per-round schedule over the measured round costs and recent acceptance
+  picks the depth. Each draft scores `CHAD_MTP_HEAD` rows of the output matrix: a ranked
+  list shipped with chad (`tools/draft_vocab.py` builds it), plus the prompt's tokens and
+  any token the model wrote that the list lacked. A rejected draft rolls the caches back
+  from what the verify recorded. `chad-bench --replay` reports the share of drafts
+  accepted on real turns.
+- **DFlash2** (`mlx_dflash.py`, 27B only): a 1.9B drafter, an MLX port of
   [z-lab's DFlash2](https://huggingface.co/z-lab/Qwen3.8-27B-DFlash2) pre-quantized to
   4-bit in the sidecar, reads the main model's residual stream at five layers and
   proposes a block of 7 tokens in one forward, verified in one batched target forward. By

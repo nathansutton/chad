@@ -28,30 +28,128 @@ cache, reporting the re-prefill that step pays with and without the fix.
 
 ## Measured throughput (M4 Pro, 24 GB)
 
-5,000-token cold prompt, 128-token decode, a follow-up turn that appends ~16 tokens:
+The shipped model, **Qwen4-35B-A3B as Unsloth's `UD-IQ2_M` GGUF**. 5,000-token cold
+prompt, 128-token decode:
+
+| | Prefill (cold) | Decode |
+|---|---|---|
+| default (drafting, up to 7 tokens a round) | ~415 tok/s | over 100 tok/s |
+| drafting capped at 5 (`CHAD_MTP_DRAFT=5`) | ~415 tok/s | 103 tok/s, every draft accepted |
+| drafting capped at 3 (`CHAD_MTP_DRAFT=3`) | ~415 tok/s | 86 tok/s, every draft accepted |
+| no drafting (`CHAD_MTP_DRAFT=0`) | ~415 tok/s | 38 tok/s |
+
+> Measured with `chad bench` on main in December 2026, across the commits that built the
+> drafting path. Prefill ran between 406 and 428 tok/s across those runs. The capped rows
+> are from the commit before the default crossed 100 (`7ce2126`, where the default read
+> 98). Run it on yours; these are hardware numbers, not scores.
+
+**Prefill is four times the previous model's**, on more parameters. Qwen4 is a
+mixture-of-experts model: each layer holds 256 experts and a token is routed through 8 of
+them plus one shared expert, so reading a token touches about 3B of the 35B parameters.
+The 27B before it was dense and read all of them.
+
+**Decode is the drafter's.** One token at a time the model writes at 38 tok/s. The file
+also carries a multi-token-prediction block, one more layer that guesses the tokens after
+the next one. chad drafts up to seven tokens with it, checks them all in a single forward
+of the main model, and keeps the ones the model would have chosen itself, so the output is
+the model's own at any temperature. How that is made cheap is
+[below](#why-decode-sits-where-it-does).
+
+**The drafted decode figure is a ceiling.** `chad-bench` continues a tiled block of code,
+and the drafter guesses nearly all of it. A coding turn is reasoning and then a tool call
+or a file, and fewer drafts are right there. `chad-bench --replay` decodes real turns
+(three built-in ones over one of chad's own modules, or the agent steps of a trajectory
+you recorded) and reports tok/s with the share of drafts accepted, reasoning and action
+apart. That is the number a session lives at. No Qwen4 figure for it is published here yet.
+
+## The agentic-loop win: read the new tokens, not the transcript
+
+At ~415 tok/s a 5,000-token transcript takes about 12 s to read cold. The next step only
+appends the model's reply, a tool call and its output, so with the prefix cache the
+follow-up turn reads just the appended tokens.
+
+```
+cache-less backend:  re-read all ~5,100 tokens  ->  ~12 s of dead air, every step
+chad (prefix cache): read the ~16 new tokens    ->  well under a second, every step
+```
+
+The gap widens with the transcript: at 40,000 tokens the cold read is over a minute and a
+half and the warm step is unchanged. That is the reason a local model can feel like an
+agent instead of a batch job. Why the cache is append-only is in
+[design](design.md#the-cache-only-appends). `chad-bench` prints the warm step's time on
+your Mac as its third number.
+
+Across sessions chad also checkpoints the system+tools KV prefix to disk and reloads it
+when you next start, so that prefix is read once, ever. There are two checkpoints: the
+full prefix, which a restart in the same project restores outright, and its
+project-independent head (the tool schemas and behavioural prompt), which any directory
+restores before reading only its own cwd, listing and docs tail. Both survive restarts
+and are invalidated exactly when the text they cache changes. The banner's
+`[warm start: N prefix tokens from disk cache]` line (or
+`[…; M project tokens prefilled in S s]` for the head-only case) says which turn you are
+about to have.
+
+## Why decode sits where it does
+
+A decode step streams the weights it uses through the chip once. On a dense model that is
+all of them; on this one it is the routed experts, the attention and deltanet projections,
+and the 350 MB output matrix. Three things decide the speed.
+
+- **The serial step (38 tok/s).** Every tensor stays in its GGUF blocks and chad's Metal
+  kernels decode them in place. The picked experts are read straight from the quantized
+  stack, each layer's decode step is compiled so its small ops fuse, and the n-gram
+  table's rows are hashed and read on the host so the GPU never waits for them.
+  `CHAD_NO_FASTPATH=1` is the A/B arm for the compiled step.
+- **What a round of drafting costs.** A round is the drafts plus one verify. On this
+  M4 Pro a round that drafts 3 tokens costs about 1.8 serial steps and one that drafts 5
+  about 2.2, and they commit 4 and 6 tokens when every draft is right. Each draft scores
+  65,536 rows of the output matrix (the tokens a coding agent writes, plus the turn's own)
+  instead of all 248,320; the verify decides the output, so this only changes which
+  drafts get proposed. `CHAD_MTP_HEAD=0` scores the whole matrix.
+- **What a wrong draft costs.** The verify has already computed everything about the
+  tokens before the wrong one, so the caches are put back to that point from what it
+  recorded, without a second forward. A per-round schedule also picks how many tokens to
+  draft from the acceptance and the round times it has measured, so text the block drafts
+  badly is drafted shallow or not at all.
+
+Isolated kernel speedups oversell: trust steady-state `chad-bench` tok/s, not
+microbenchmarks. You do not tune any of this: chad picks the KV bit width and the draft
+depth at startup and as it runs. MLX's own runtime knobs are left alone, since every
+setting of `MLX_METAL_FAST_SYNCH` and the command-buffer limits measured slower than the
+defaults.
+
+## Two throughput levers
+
+**Thinking.** This is a reasoning model, and reasoning is most of what it generates on a
+coding task (65% of the tokens across the 36 tasks of the previous model's published run,
+`q3kxl-chad-h36`). Those tokens are wall clock. `--no-think` skips them and is the most
+effective time-to-done lever on well-scoped work; thinking stays on by default because it
+helps on harder tasks.
+
+**Drafting depth.** `CHAD_MTP_DRAFT` caps how many tokens a round drafts (default 7, the
+schedule picks below it), and `CHAD_NO_MTP=1` leaves the block unloaded and decodes
+serially. Prompt-lookup decoding stays off for this model.
+
+# The previous model: Qwen3.8-27B (chad 2.5.0 and earlier)
+
+Everything below was measured on the model chad shipped through 2.5.0, a dense 27B with a
+separate DFlash2 drafter, and has not been re-measured on Qwen4. It stays because the
+comparisons are the published record for that model and the methods carry over.
 
 | Model | Prefill (cold) | Decode | Warm-step prefill |
 |---|---|---|---|
-| **Qwen3.8-27B `UD-Q3_K_XL` GGUF** (shipped) | 104 tok/s | 46.1 tok/s | 0.51 s (16 tok) |
+| Qwen3.8-27B `UD-Q3_K_XL` GGUF | 104 tok/s | 46.1 tok/s | 0.51 s (16 tok) |
 | same, serial (`CHAD_NO_DFLASH=1`) | 105 tok/s | 11.6 tok/s | 0.51 s (16 tok) |
 
-> Measured with the command above on chad 2.3.0 (`ca0598a`). Run it on yours; these are
-> hardware numbers, not scores.
+> chad 2.3.0 (`ca0598a`), M4 Pro, 24 GB.
 
-Prefill is the honest cost of a dense checkpoint: every one of the 27B parameters is read
-for every prompt token, so ~105 tok/s is this chip's compute roofline, not a tuning
-failure. It falls as context grows, since attention is quadratic. Decode is nearly flat.
-The warm step is a property of the prefix cache, not the weights, and it is the number
-that decides how the agent feels.
-
-The drafted decode figure is a ceiling. `chad-bench` tiles a block of code and the drafter
-accepts nearly all of it. Across the 36 agent tasks of a published polyglot run
+Across the 36 agent tasks of a published polyglot run
 ([`q3kxl-chad-h36`](../benchmarks/polyglot/RUNS.md)) the median trial decoded at
-21.2 tok/s, and that is the number a session lives at.
+21.2 tok/s against the 46 above: the gap between a benchmark's text and a session's.
 
 ## Same model, same Mac, stock engine
 
-What chad's engine buys over a generic tool pointed at the same weights on the same
+What chad's engine bought over a generic tool pointed at the same 27B weights on the same
 laptop. Both read Unsloth's `UD-Q3_K_XL` GGUF, and both can speculate with the same
 DFlash2 drafter. One engine resident at a time, each measured with its own native
 benchmark on a 512-token prompt and a 128-token generation:
@@ -85,93 +183,27 @@ the measured rows are committed under `benchmarks/stock/_runs/`.
   engines can reuse a prompt prefix; chad keeps the transcript a strict token-prefix of
   the live cache by construction, across compaction and across sessions.
 
-## The agentic-loop win: ~0.55 s per step, not ~48 s
+## The warm start, measured
 
-On the shipped model a 5,000-token transcript prefills cold in ~48 s. The next step only
-appends the model's reply, a tool call and its output, so with the prefix cache the
-follow-up turn prefills just the ~16 appended tokens in ~0.55 s.
-
-```
-cache-less backend:  re-prefill all 5,143 tokens  ->  ~48 s of dead air, every step
-chad (prefix cache): prefill the 16 new tokens     ->  ~0.55 s, every step
-```
-
-That ~85× gap is the reason a local model can feel like an agent instead of a batch job,
-and it widens with the transcript. Why the cache is append-only is in
-[design](design.md#the-cache-only-appends).
-
-## The second session in a project starts warm
-
-Across sessions there is a second win, and it is larger: chad checkpoints the system+tools
-KV prefix to disk and reloads it when you next start, so the ~2.8k-token prefix is
-prefilled once, ever. (It carries no skills catalog, which is most of why it is ~2.8k and
-not ~8k; see [Agent Skills](configuration.md#agent-skills-agentskillsio).) Measured on the
-shipped model, one fixture and one ask:
+On that model a 5,000-token transcript prefilled cold in ~48 s and the warm follow-up
+step in ~0.55 s. Across sessions, with the ~2.8k-token system+tools prefix restored from
+its disk checkpoint, one fixture and one ask:
 
 | | cold (first session in a project) | warm (checkpoint hit) |
 |---|---|---|
 | ask → first tool call | 75.6 s | **5.5 s** |
 | whole turn | ~103 s | **31.4 s** |
 
-There are two checkpoints: the full prefix, which a restart in the same project restores
-outright, and its project-independent head (the tool schemas and behavioural prompt), which
-any directory restores before prefilling only its own cwd, listing and docs tail, ~320
-tokens in 3.2–3.6 s. Both survive restarts and are invalidated exactly when the text they
-cache changes. The banner's `[warm start: N prefix tokens from disk cache]` line (or
-`[…; M project tokens prefilled in S s]` for the head-only case) says which turn you are
-about to have.
+## Where its decode sat
 
-## Why decode sits where it does
-
-Each token streams the resident weights through the chip once, so
-`tok/s ≈ bandwidth / resident bytes`. On a dense model that story is right, which is why
-the quant is aggressive: shrinking the weights is the only decode lever there is. 13.2 GB
-against this M4 Pro's ~273 GB/s is the envelope, and no kernel work moves it. The GGUF's
-codebook formats cost more to decode than an affine group, so the serial step sits under
-the envelope at ~12 tok/s, and the drafter carries the speed story.
-
-Inside the envelope, two things decide how close you get:
-
-- **Dispatch cost is real.** A decode step issues hundreds of Metal kernels per token,
-  each with ~9 µs of launch and gap latency, and a step waiting on the command queue does
-  not care how few bytes you read. The fast path (`mlx_fastpath.py`) concatenates each
-  layer's MLP `gate|up` pair and the GatedDeltaNet's four same-input projections into
-  single matmuls and compiles the S=1 layer step. Row-wise math is unchanged and greedy
-  token choices were verified identical to stock. Prefill keeps the stock op graph, since
-  compiled kernels change bf16 rounding and on a recurrent hybrid that compounds across
-  the transcript. `CHAD_NO_FASTPATH=1` is the A/B arm.
-- **Attention is a reuse problem.** With the math ablated out, the fused quantized-KV
-  kernel streams at ~331 GB/s, this machine's roofline, and ~68% of its runtime is the GQA
-  q-heads re-reading staged K/V. So `mlx_qsdpa.py` gives each simdgroup its own position
-  stream instead of its own head, and carries a multi-token tier so speculative
-  verification and prefill get the fused path too: 8% at 8k context and 30% at 38k over
-  the dequantize-the-cache fallback.
-
-Isolated kernel speedups oversell badly: the attention retile measured 1.26–1.40× on the
-kernel and moved the decode step ~2%, because attention is a fifth of it. Trust
-steady-state `chad-bench` tok/s, not microbenchmarks. You do not tune any of this: chad
-picks the KV bit width, attention schedule and draft depth at startup from measurements.
-MLX's own runtime knobs are left alone, since every setting of `MLX_METAL_FAST_SYNCH` and
-the command-buffer limits measured slower than the defaults.
-
-## Two throughput levers
-
-**Thinking.** This is a reasoning model, and `<think>` is 65% of what it generates across
-the 36 tasks of `q3kxl-chad-h36`. Decode runs at a fixed tok/s whatever it is writing, so
-those tokens are pure wall clock. `--no-think` skips them and is the most effective
-time-to-done lever on well-scoped work; thinking stays on by default because it helps on
-harder tasks.
-
-**Speculative decoding.** A DFlash2 block drafter, a 1.9B model that reads the main
-model's residual stream at five layers, proposes a block of tokens in one forward. The
-block is verified in one batched main-model forward and accepted by exact rejection
-sampling, so every emitted token is the model's own choice. On the shipped GGUF a round
-costs ~2.0 serial steps from depth 2 to a full block of 8, because the verify decodes
-each weight block once for every row where a stock matmul re-reads it per row. A
-per-round schedule narrows the draft when acceptance drops; `CHAD_DFLASH_ADAPTIVE=0` is
-the fixed-width arm and `CHAD_NO_DFLASH=1` turns speculation off. Prompt-lookup decoding
-is implemented but opt-in (`CHAD_USE_PLD=1`): it drafts from context recurrence, measured
-at +2.2% of generated tokens, and does not compose with the block drafter.
+Dense weights stream through the chip once per token, so `tok/s ≈ bandwidth / resident
+bytes`: 13.2 GB against this M4 Pro's ~273 GB/s, with the GGUF's codebook formats holding
+the serial step at ~12 tok/s. The fast path (`mlx_fastpath.py`) fused each layer's
+same-input projections and compiled the one-token step; `mlx_qsdpa.py` fused attention
+over the 8-bit KV cache (8% at 8k context and 30% at 38k over dequantizing the cache). The
+DFlash2 block drafter, a 1.9B model reading the main model's residual stream at five
+layers, proposed a block of tokens in one forward; a round cost ~2.0 serial steps from
+depth 2 to a full block of 8.
 
 ## Nine harnesses, one laptop
 

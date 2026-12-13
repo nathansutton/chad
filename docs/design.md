@@ -9,6 +9,11 @@ inside tool results instead of as more tools.
 1.x did the opposite, and we spent a summer finding that out. What each module does is in
 [architecture](architecture.md).
 
+> The measurements on this page were taken on Qwen3.8-27B, the model chad shipped through
+> 2.5.0. The default is now Qwen4-35B-A3B, which reads a prompt about four times faster;
+> the argument is the same and only the sizes change. Its numbers are in
+> [benchmarks](benchmarks.md), and [the weights](#the-weights) ends with what moved.
+
 ## Reading is the expensive part
 
 An agent loop sends the whole conversation back on every step. On an M4 Pro this model
@@ -108,6 +113,15 @@ The cost is 6 GB of weights: ~74k of context on 24 GB instead of the ternary's ~
 run cited here is in the public
 [dataset of eval runs](https://huggingface.co/datasets/nathansutton/chad-polyglot-runs),
 indexed in [`RUNS.md`](../benchmarks/polyglot/RUNS.md).
+
+Then the model changed, and the lesson held. Qwen4-35B-A3B is the default now, and it
+loads the same way: Unsloth's `UD-IQ2_M` GGUF, every tensor in its llama.cpp blocks,
+decoded by chad's kernels. Two things are different. It is a mixture-of-experts model, so
+a token reads about 3B of its 35B parameters and a prompt is read about four times faster
+than the dense 27B read one. And its drafter is not a second model: the file ends with a
+multi-token-prediction block, and chad drafts with that, which is why there is no sidecar
+to download and no memory spent on one. The 27B's own kernels were not carried over, so
+that model needs chad 2.5.0.
 
 ## Five tools
 

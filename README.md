@@ -8,7 +8,7 @@
 > *Coding under supervision.*
 
 chad is a coding agent that runs entirely on an Apple Silicon Mac via
-[MLX](https://github.com/ml-explore/mlx). One 27B model and no API key.
+[MLX](https://github.com/ml-explore/mlx). One 35B model and no API key.
 (Not affiliated with Anthropic.)
 
 ```bash
@@ -16,7 +16,7 @@ uvx chad-code          # runs anywhere; `uv tool install chad-code` makes it `ch
 uvx chad-code prove    # offline smoke test: 4 tiny fix-it tasks, verified, timed 🗿
 ```
 
-The first run asks, then downloads the model once (~14 GB; it needs ~30 GB free the first time). The PyPI package is `chad-code`.
+The first run asks, then downloads the model once (~27 GB; it needs ~44 GB free the first time). The PyPI package is `chad-code`.
 
 ![chad fixing a failing test end to end: reason, read, edit, run pytest, confirm green, all on a local model](https://raw.githubusercontent.com/nathansutton/chad/main/docs/demo.gif)
 
@@ -29,7 +29,7 @@ for the same reason llama.cpp is: it works with everything. chad is moving the o
 
 **1 set of silicon**.  This project is focused on making the macbook pro you already have usable.  Not a $10K GPU.
 
-**1 capable model**. `Qwen 3.8 27B`.  This isn't the frontier, but you probably aren't solving frontier problems.  Focus on 1 model buys _speed_.  You'll experience ~ 50 tokens/second generation in a real session instead of ~ 10 tokens/second for stock llama.cpp implementations.  This speed comes from MLX, a couple of targeted custom kernels for this model, and a bundled dflash2 drafter.  The weights are Unsloth's `UD-Q3_K_XL` GGUF and are read natively into MLX.
+**1 capable model**. `Qwen4-35B-A3B`.  This isn't the frontier, but you probably aren't solving frontier problems.  Focus on 1 model buys _speed_.  On an M4 Pro `chad-bench` reads a prompt at ~415 tokens/second and writes at over 100, against 38 with the same weights decoded one token at a time.  A real coding turn drafts less well than the benchmark's text and runs slower; `chad-bench --replay` measures that on your Mac.  The speed comes from MLX, custom Metal kernels for this model, and the drafter that ships inside the model's own file.  The weights are Unsloth's `UD-IQ2_M` GGUF and are read natively into MLX.
 
 **1 tightly-coupled agent loop**.  Instead of a standard /completions endpoint, the agent loop in chad owns the backend process.  This comes with nice advantages that make the KV cache more stable and the coding experience measurably better (no long prefills!).  
 
