@@ -18,6 +18,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(
 
 from chad.render import (  # noqa: E402
     _is_err,
+    _StreamView,
     _tilde,
     ansi_fragment,
     banner,
@@ -134,6 +135,32 @@ def test_background_load_failure_unblocks_worker():
     tui._load_model()
     assert tui._model_ready.is_set()
     assert "no metal" in tui._load_error
+
+
+def _stream(raw, chunk=3):
+    """Feed `raw` through a template-opened-think stream view a few chars at a time."""
+    out = {"think": "", "stream": ""}
+    view = _StreamView(lambda k, t: out.__setitem__(k, out[k] + t), started_in_think=True)
+    for i in range(0, len(raw), chunk):
+        view.feed(raw[i:i + chunk])
+    view.close()
+    return out
+
+
+def test_tool_call_inside_unclosed_think_stays_hidden():
+    # Qwen4 often never closes the template's <think> and writes the call inside it;
+    # the reasoning view must not print the call's XML (it did, in grey, every step).
+    out = _stream("Check the test.\n<function=bash>\n<parameter=command>\npytest -q\n"
+                  "</parameter>\n</function>\n")
+    assert "<function" not in out["think"] and "<parameter" not in out["think"]
+    assert "pytest -q" not in out["think"]
+    assert out["think"].startswith("Check the test.")
+    assert out["stream"] == ""
+
+
+def test_closed_think_still_splits_reasoning_from_prose():
+    out = _stream("plan it</think>Done.<tool_call>{\"name\": \"done\"}</tool_call>")
+    assert out["think"] == "plan it" and out["stream"] == "Done."
 
 
 def test_tilde_collapses_home():
