@@ -5,7 +5,7 @@
 - An Apple Silicon Mac with 24 GB of RAM or more, on macOS 14 or later.
 - [`uv`](https://docs.astral.sh/uv/getting-started/installation/), which installs and
   runs chad.
-- About 30 GB of free disk for the first run: a ~14 GB download plus a ~13 GB converted
+- About 44 GB of free disk for the first run: a ~27 GB download plus a ~15 GB converted
   copy that makes later starts fast. chad checks before it downloads.
 - `git`, which `/undo` uses to snapshot your files (`xcode-select --install` on a new Mac).
 

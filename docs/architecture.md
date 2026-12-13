@@ -30,17 +30,18 @@ Tests are listed by which ones import the module.
 | `config.py` | Single source of truth for `CHAD_*` configuration: typed accessors that warn and degrade a bad value to the default. | `test_config.py`, `test_seatbelt.py` |
 | `diag.py` | The opt-in session log (`CHAD_SESSION_LOG`): secret-redacted, size-rotated, never model-facing. | `test_log_redaction.py` |
 | `engine.py` | The MLX engine and its persistent prefix KV cache, extended across turns by diffing token ids; checkpointed to disk for the stable prefix and for the whole session at quit. | `test_engine.py`, `test_engine_dflash.py`, `test_engine_kvquant.py`, `test_engine_pld_hybrid.py`, `test_engine_pld_wide.py`, `test_warm_prefix_tiers.py` |
-| `gguf_pack.py` | Loader for Unsloth's GGUF checkpoints of the qwen3_5 hybrid: undoes llama.cpp's converter layouts and keeps every projection in its original blocks. | `test_gguf_pack.py`, `test_cli.py` |
+| `gguf_pack.py` | Loader for Unsloth's GGUF checkpoints of the qwen3_5 hybrid (Qwen3.8-27B, the model through 2.5.0; refused at load now), and the GGUF plumbing `gguf_qwen4.py` shares: hub specs and the block-format projection modules. | `test_gguf_pack.py`, `test_cli.py` |
+| `gguf_qwen4.py` | Loader for the shipped model, Qwen4-35B-A3B: reads the GGUF into mlx-lm's `qwen4_exp` with every tensor in its original blocks, memory-maps the n-gram table, and carries the model's own speed work (the compiled per-layer decode step, the MTP block that drafts, the draft head, and the rollback of a rejected draft). | `test_gguf_qwen4.py`, `test_engine_qwen4.py`, `test_qwen4_fastpath.py` |
 | `guardrails.py` | The pure predicates `run_turn` calls: loop guard, verify-before-done and empty-done gating, no-tool-call nudges. | `test_agent_guards.py`, `test_gate.py`, `test_agent_e2e.py` |
 | `ignore.py` | The directories no tree-walk enters. | `test_ignore.py` (through the `tools`/`repomap`/`skills` re-exports) |
 | `levers.py` | The registry of result-channel levers, each with a name and an `enabled()` guard so `CHAD_DISABLE` can ablate one at a time. | `test_levers.py`, `test_ambient.py` |
 | `mcp.py` | MCP client: read the config files, connect each server, expose its tools as `mcp__<server>__<tool>`, dispatch calls. | `test_mcp.py`, `test_mcp_oauth.py` |
 | `mcp_oauth.py` | OAuth for hosted MCP servers: per-server token storage and the browser/loopback redirect flow, behind `CHAD_MCP_OAUTH`. | `test_mcp_oauth.py`, `test_mcp.py` |
-| `mlx_dflash.py` | The DFlash2 block drafter: load, forward, and the target-residual tap. | `test_engine_dflash.py`, `test_cli.py` |
-| `mlx_fastpath.py` | Decode fast path for the dense qwen3_5 hybrid: fused projections and compiled S=1 layer steps. | `test_mlx_fastpath.py`, `test_engine_dflash.py` |
+| `mlx_dflash.py` | The DFlash2 block drafter for the 27B (load, forward, the target-residual tap), and the per-round draft-depth policy that Qwen4's drafter also uses. | `test_engine_dflash.py`, `test_cli.py` |
+| `mlx_fastpath.py` | Decode fast path for the dense qwen3_5 hybrid (27B only): fused projections and compiled S=1 layer steps. | `test_mlx_fastpath.py`, `test_engine_dflash.py` |
 | `mlx_gguf.py` | GGUF block dequantizers as Metal device functions, bit-exact to gguf.quants, under a fused GEMV, an MMA verify kernel and a sliced expand for prefill. | `test_gguf_kernels.py`, `test_gguf_pack.py` |
 | `mlx_qmm_mma.py` | Small-M quantized matmul for speculative verify: reads each weight group once for all rows. | `test_mlx_qmm_mma.py` |
-| `mlx_qsdpa.py` | Fused attention over the 8-bit quantized KV cache, for decode, verify and prefill. | `test_mlx_qsdpa.py`, `test_engine_kvquant.py` |
+| `mlx_qsdpa.py` | Fused attention over the 8-bit quantized KV cache, for decode, verify and prefill (27B only; Qwen4's attention gathers the rows its indexer picks). | `test_mlx_qsdpa.py`, `test_engine_kvquant.py` |
 | `prism_pack.py` | Loader for Hadamard-rotated 2-bit packs, which mlx-lm's plain loader would load without the rotation. | `test_prism_pack.py` |
 | `prompt.py` | System-prompt construction and the answer-on-paper / verify-nudge intent classifier. | `test_intent.py`, `test_warm_prefix_tiers.py`, `test_ambient.py`, `test_skills.py` |
 | `prove.py` | `chad prove`: a smoke test pinned to the shipped model, offline after the cache check. | `test_prove.py` |
