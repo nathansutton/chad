@@ -23,7 +23,7 @@ at a time. It is started once, not per block, because load/teardown cycling of a
 this size has panicked this GPU twice; each block empties the server's slots before its
 first trial (`proxy.erase_slots`), so no arm inherits another's prefix cache.
 
-A 24 GB laptop holds one 27B engine. Two resident — llama-server beside an MLX block —
+A 24 GB laptop holds one engine of this model. Two resident — llama-server beside an MLX block —
 means swap. So an in-process block refuses while a llama-server or another block is
 running, a CLI block refuses while another block is running, and this server refuses to
 start beside either.
@@ -38,7 +38,7 @@ import time
 import urllib.request
 from collections.abc import Callable, Mapping
 
-ALIAS = "qwen3.8-27b-local"          # the model id every arm asks the server for
+ALIAS = "qwen4-35b-a3b-local"        # the model id every arm asks the server for
 DEFAULT_PORT = 8081
 DEFAULT_CTX = 32768
 HEALTH_TIMEOUT_S = 600
