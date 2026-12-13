@@ -266,8 +266,7 @@ def test_no_run_output_is_tracked():
     if out.returncode != 0:
         pytest.skip("not a git checkout")
     run_output = re.compile(r"(^|/)(_runs|_work|_kv|_data|_publish|trajectories)/|trials\.jsonl$")
-    tracked = [p for p in out.stdout.splitlines()
-               if run_output.search(p) and not p.startswith("benchmarks/stock/_runs/")]
+    tracked = [p for p in out.stdout.splitlines() if run_output.search(p)]
     assert tracked == [], "run output belongs in a published bundle (publish.py), not in git"
 
 

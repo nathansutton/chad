@@ -133,8 +133,8 @@ serially. Prompt-lookup decoding stays off for this model.
 # The previous model: Qwen3.8-27B (chad 2.5.0 and earlier)
 
 Everything below was measured on the model chad shipped through 2.5.0, a dense 27B with a
-separate DFlash2 drafter, and has not been re-measured on Qwen4. It stays because the
-comparisons are the published record for that model and the methods carry over.
+separate DFlash2 drafter, and has not been re-measured on Qwen4. It stays because these
+numbers are the published record for that model and the methods carry over.
 
 | Model | Prefill (cold) | Decode | Warm-step prefill |
 |---|---|---|---|
@@ -146,42 +146,6 @@ comparisons are the published record for that model and the methods carry over.
 Across the 36 agent tasks of a published polyglot run
 ([`q3kxl-chad-h36`](../benchmarks/polyglot/RUNS.md)) the median trial decoded at
 21.2 tok/s against the 46 above: the gap between a benchmark's text and a session's.
-
-## Same model, same Mac, stock engine
-
-What chad's engine bought over a generic tool pointed at the same 27B weights on the same
-laptop. Both read Unsloth's `UD-Q3_K_XL` GGUF, and both can speculate with the same
-DFlash2 drafter. One engine resident at a time, each measured with its own native
-benchmark on a 512-token prompt and a 128-token generation:
-
-| Engine | Prefill | Decode | Speculative decoding |
-|---|---|---|---|
-| llama.cpp `llama-bench` (build 10470) | 102 tok/s | 10.9 tok/s | off |
-| llama.cpp `llama-server` (build 11184), serial | 96 tok/s | 11.4 tok/s | off |
-| llama.cpp `llama-server` (build 11184) | 95 tok/s | 11.1 tok/s | DFlash2 drafter (Q4_K_M GGUF), 96.5% accepted |
-| **chad**, serial (`CHAD_NO_DFLASH=1`) | 102 tok/s | 11.7 tok/s | off |
-| **chad**, default | 101 tok/s | **48.2 tok/s** | DFlash2 block drafter |
-
-Ollama was measured once on the same GGUF (0.32.15, `FROM`-only Modelfile, temperature 0)
-at 96 / 10.9 tok/s, the llama.cpp number as expected; it runs llama.cpp underneath.
-Reproduce the rows with `benchmarks/stock/stock.py` ([README](../benchmarks/stock/README.md));
-the measured rows are committed under `benchmarks/stock/_runs/`.
-
-- **Prefill is a wash.** A dense 27B reads every parameter for every prompt token on
-  either engine.
-- **Serial decode is a wash.** Same bytes, same bandwidth wall. Decoding the GGUF's
-  codebook formats, not kernel dispatch, is what bounds it.
-- **The drafter is the gap, and the verify pass decides it.** llama.cpp runs the same
-  drafter and accepts 96.5% of what it proposes, yet decodes no faster, because its Metal
-  path runs an 8-token verify batch at ~6.4× the cost of a serial step (`llama-bench -p
-  1,2,4,8,16 -n 0`: 11.3 / 12.8 / 13.6 / 14.0 / 45.5 tok/s, recorded in
-  `_runs/llama-dflash.json`), so no acceptance rate can pay for the round. chad's whole
-  round at the same width costs ~2.0 serial steps. llama.cpp's DFlash2 PR reports ~1.8× on
-  an M5 Pro with a Q4_K_M target, so this measures this GGUF on this Mac, not llama.cpp's
-  DFlash2 in general.
-- **The per-step cost in an agent loop is what no single-shot benchmark shows.** Both
-  engines can reuse a prompt prefix; chad keeps the transcript a strict token-prefix of
-  the live cache by construction, across compaction and across sessions.
 
 ## The warm start, measured
 

@@ -10,9 +10,8 @@ builds and, after the manual `pypi` environment approval, publishes `chad-code` 
 3. **CHANGELOG.md**: move `[Unreleased]` under the new version with its date. Say
    explicitly whether the model changed: a model bump is what tells users a re-download
    is coming and old snapshots can be freed.
-4. **Hardware tables.** If the model or the engine changed, re-run `chad-bench` and
-   `benchmarks/stock/` on the release build and refresh `docs/benchmarks.md` in the same
-   commit as the version bump. The docs carry measurements a reader can reproduce on their
+4. **Hardware tables.** If the model or the engine changed, re-run `chad-bench` on the release
+   build and refresh `docs/benchmarks.md` in the same commit as the version bump. The docs carry measurements a reader can reproduce on their
    own Mac and nothing else: no pass rates, no leaderboards, no numbers against other
    agents or hosted models.
 5. **Version bump** in both `pyproject.toml` and `src/chad/__init__.py`; they must match.
