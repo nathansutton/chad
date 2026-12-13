@@ -2768,7 +2768,7 @@ class Engine:
           sound; it only costs the drafter cross-turn context, which affects
           acceptance rate, never correctness.
         """
-        from . import mlx_fastpath
+        from . import gguf_qwen4, mlx_fastpath
 
         # `fed_ids` (set once decoding starts) is this loop's ledger; if anything below
         # raises, _settle_after_error decides whether the cache still matches it.
@@ -2887,9 +2887,12 @@ class Engine:
                                     + [d.reshape(1).astype(mx.uint32)
                                        for d in d_arrs])
                      if k else mx.array([y_val], dtype=mx.uint32))
+                # Qwen4's own collector: what its layers computed, so a rejection
+                # lands the recurrent caches on the accepted prefix by slicing.
                 try:
                     mlx_fastpath.GDN_COLLECTOR = coll
-                    with drafter.tapped():
+                    with drafter.tapped(), gguf_qwen4.rewinding(
+                            bool(hybrid and k and self._qwen4)) as rewind:
                         hid = _hidden(y[None], cache=mc)
                     logits = _logits(hid)[0]
                 finally:
@@ -3019,6 +3022,12 @@ class Engine:
                                     b_[:, :n_keep], A_log, dt_bias, st0, None,
                                     use_kernel=use_k)
                                 c.cache[1] = st
+                            self._trim_kv(k - n_acc)
+                        elif rewind is not None and rewind.covers(arr):
+                            # Qwen4: every recurrent cache recorded its step. Land
+                            # each on the pending token plus the accepted drafts;
+                            # the attention rows past them trim. No second forward.
+                            rewind.land(n_acc + 1)
                             self._trim_kv(k - n_acc)
                         else:
                             # Fallback (no fastpath GDN, so no checkpoints):
@@ -3251,12 +3260,12 @@ class _DFlashDrafter:
 
 
 # Seed for the MTP round-cost ladder: T(d) / T(0) for a round that drafts d tokens.
-# From an M1 (8 of the 40 layers, each part timed at widths 1..8 and scaled to 40):
-# a verify of d + 1 rows costs about 1.10 + 0.14 d one-token steps (the first extra
-# row also moves the output matrix to its wider kernel), and each draft about 0.04
-# (one layer and a 64k-row slice of the output matrix). The policy re-prices every
-# depth from the rounds it runs.
-_MTP_ROUND_COSTS = (1.0, 1.28, 1.46, 1.64, 1.82, 2.0, 2.18, 2.36)
+# From an M4 Pro's `chad bench` with every draft accepted: 86 tok/s at a cap of 3 and
+# 103 at 5 are rounds of 46.5 and 58.3 ms against a 26 ms one-token step, so about
+# 1.12 + 0.225 d. (An M1's parts, timed apart, had put a draft at 0.04 and each extra
+# verify row at 0.14: the whole round costs more than its parts.) The policy
+# re-prices every depth from the rounds it runs.
+_MTP_ROUND_COSTS = (1.0, 1.34, 1.57, 1.79, 2.02, 2.24, 2.47, 2.69)
 
 
 class _MTPDrafter:

@@ -13,6 +13,8 @@ uv run chad-bench                       # default: 5000-token prefill, 128-token
 uv run chad-bench --prefill-tokens 8000 --gen-tokens 256
 uv run chad-bench --chunk 1024          # force a prefill chunk size
 uv run chad-bench --agentic             # the truncated-turn cache miss, below
+uv run chad-bench --replay              # three real coding turns: tok/s and the share of drafts accepted
+uv run chad-bench --replay run.json     # the same over agent steps of a recorded trajectory (CHAD_TRAJECTORY)
 ```
 
 It drives the real engine on the real model and reports three things: cold prefill (how

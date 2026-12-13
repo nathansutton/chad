@@ -226,3 +226,65 @@ def test_drafting_over_a_slice_of_the_vocabulary_keeps_the_output(temp, monkeypa
     if not temp:
         assert list(stats.gen_ids) == truth
         assert len(eng._draft_head) > VOCAB // 2
+
+
+# ------------------------------------------------------------- rollback without a re-feed
+
+def _recurrent(eng):
+    from mlx_lm.models import cache as cache_utils
+    return [c for c in eng._cache if isinstance(c, cache_utils.ArraysCache)]
+
+
+@pytest.mark.parametrize("keep", [1, 2, 4, 5])
+@pytest.mark.parametrize("bits", [None, 8], ids=["fp16", "q8"])
+def test_a_verify_lands_on_any_prefix_without_reading_it_again(keep, bits, monkeypatch):
+    """A five-token forward with the collector armed, landed on its first `keep`
+    tokens and trimmed, against a cache that read only those: every recurrent array
+    (deltanet windows and states, the PLE layer's windows, the held residual), every
+    row count, and the next step's logits."""
+    monkeypatch.delenv("CHAD_NO_FASTPATH", raising=False)
+    _KV["bits"], _KV["mtp"] = bits, True
+    try:
+        prompt, step = _ids(48, 7), _ids(5, 8)
+        engines = []
+        for _ in range(2):
+            eng = _engine(_model())
+            assert gguf_qwen4.install_fastpath(eng.model)
+            eng._prefill(prompt, chunk=len(prompt))
+            engines.append(eng)
+        wide, narrow = engines
+
+        with gguf_qwen4.rewinding() as rewind:
+            wide.model(mx.array([step], dtype=mx.uint32), cache=wide._cache)
+        assert rewind.covers(_recurrent(wide))
+        rewind.land(keep)
+        wide._trim_kv(len(step) - keep)
+
+        narrow.model(mx.array([step[:keep]], dtype=mx.uint32), cache=narrow._cache)
+        assert [c.offset for c in wide._attention_leaves()] \
+            == [c.offset for c in narrow._attention_leaves()] == [len(prompt) + keep] * 6
+        for got, want in zip(_recurrent(wide), _recurrent(narrow), strict=True):
+            for a, b in zip(got.cache, want.cache, strict=True):
+                assert a.shape == b.shape and a.dtype == b.dtype
+                np.testing.assert_allclose(np.asarray(a.astype(mx.float32)),
+                                           np.asarray(b.astype(mx.float32)),
+                                           rtol=0, atol=2e-3)
+        nxt = mx.array([[11]], dtype=mx.uint32)
+        got = np.asarray(wide.model(nxt, cache=wide._cache)[0, -1].astype(mx.float32))
+        want = np.asarray(narrow.model(nxt, cache=narrow._cache)[0, -1].astype(mx.float32))
+    finally:
+        _KV["bits"], _KV["mtp"] = None, False
+    np.testing.assert_allclose(got, want, rtol=0, atol=2e-3)
+
+
+def test_a_forward_on_the_stock_graph_is_not_covered():
+    """Without the compiled layers nothing records: the engine must re-feed."""
+    _KV["bits"], _KV["mtp"] = None, True
+    try:
+        eng = _engine(_model())
+        eng._prefill(_ids(48, 7), chunk=48)
+        with gguf_qwen4.rewinding() as rewind:
+            eng.model(mx.array([_ids(3, 8)], dtype=mx.uint32), cache=eng._cache)
+        assert not rewind.covers(_recurrent(eng))
+    finally:
+        _KV["bits"], _KV["mtp"] = None, False
