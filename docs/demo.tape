@@ -7,7 +7,7 @@
 #
 # Two moments are the demo; keep both:
 #   * the banner — the session states what it is: version, model, context, cwd. The
-#     model name is the whole pitch (a 27B on this laptop, not an API).
+#     model name is the whole pitch (a 35B MoE on this laptop, not an API).
 #   * the unbroken run — read, reason, edit, verify, with the work visible as it lands.
 #
 # The session runs `--yolo` deliberately: in the default (normal) mode every edit and
@@ -43,16 +43,18 @@
 # timed. Overshoot: a few dull frames of a finished transcript. Undershoot: `/exit` typed
 # into a running turn. When in doubt, lengthen — never shorten.
 #
-# Offsets below were measured on the shipped Qwen3.8-27B, warm, M4 Pro (24 GB): ready 4.1s,
-# first tool +5.5s, edit +23.1s, verify +27.0s, turn done +31.4s. Re-measure if the model
-# or the ask changes — run the same ask headless with timestamped output and read them off.
+# Offsets: the Qwen3.8-27B on an M4 Pro (24 GB), warm, gave ready 4.1s, first tool +5.5s,
+# edit +23.1s, verify +27.0s, turn done +31.4s. The current GIF is a Linux take of
+# Qwen4-35B-A3B (docs/demo_linux.sh, llama-server on a Radeon R9700): ready ~1s, turn done
+# ~10s after the ask. Not yet measured on a Mac with Qwen4. Re-measure if the model, the
+# machine or the ask changes — run the same ask headless with timestamped output.
 #
 # Sampling is not deterministic: a take where the model fumbles (invents a path, re-reads,
 # wanders) is a bad demo, not a bad tape. Watch the frames; if it wandered, run it again.
 
 Output docs/demo.gif
 
-Set Shell zsh
+Set Shell bash
 Set FontSize 15
 Set Width 1200
 Set Height 640
@@ -62,9 +64,11 @@ Set WaitTimeout 4m
 
 # --- fixture: a tiny project with one failing test (off camera) -----------------
 # `chad` is bound to THIS working tree, not whatever is installed globally — the GIF
-# must show the code in the repo it ships with.
+# must show the code in the repo it ships with. On a Mac CHAD_DEMO_ENTRY and
+# CHAD_DEMO_ARGS are unset and this is plain `chad`; docs/demo_linux.sh sets them to
+# record on Linux. stderr is dropped: a Mac prints nothing there, Linux prints warnings.
 Hide
-Type `unalias chad 2>/dev/null; chad() { VIRTUAL_ENV= uv run --no-sync --project ~/repo/chad chad "$@" }`
+Type `unalias chad 2>/dev/null; chad() { VIRTUAL_ENV= uv run --no-sync --project ~/repo/chad ${CHAD_DEMO_ENTRY:-chad} $CHAD_DEMO_ARGS "$@" 2>/dev/null; }`
 Enter
 Type `demo_dir=$(mktemp -d /tmp/chad-demo-XXXX) && cd "$demo_dir"`
 Enter
@@ -114,12 +118,13 @@ Sleep 1s
 Enter
 
 # --- the run: warm start, then reads, reasons, edits, verifies --------------------
-# Nothing is hidden here. The turn opens with chad's own "[warm start: N prefix tokens
-# from disk cache]" line, which is the sentence that explains why the rest is quick, then
-# runs ~31s to done. The margin below is deliberate: overshooting leaves the finished
+# Nothing is hidden here. On a Mac the turn opens with chad's own "[warm start: N prefix
+# tokens from disk cache]" line, which explains why the rest is quick (the llama backend
+# has no such checkpoint, so a Linux take has no such line). Then it runs to done. The
+# margin below is deliberate: overshooting leaves the finished
 # transcript on screen (which the viewer wants to read anyway), undershooting types
-# `/exit` into a running turn.
-Sleep 42s
+# `/exit` into a running turn. 20s covers the ~10s Linux take twice over.
+Sleep 20s
 
 # --- green, on a laptop, on local weights ----------------------------------------
 Type "/exit"

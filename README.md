@@ -20,7 +20,7 @@ The first run asks, then downloads the model once (~27 GB; it needs ~44 GB free 
 
 ![chad fixing a failing test end to end: reason, read, edit, run pytest, confirm green, all on a local model](https://raw.githubusercontent.com/nathansutton/chad/main/docs/demo.gif)
 
-> Real session, unedited.
+> Real session with the shipped model, recorded on Linux ([how](https://github.com/nathansutton/chad/blob/main/docs/demo_linux.sh)); startup notices only Linux prints are hidden.
 
 ## Why chad
 
