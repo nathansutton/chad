@@ -32,11 +32,12 @@ The default file is Unsloth's UD-IQ2_M, fetched from their repo as it is: two sp
 the model (15.1 GB) and the n-gram table (11.5 GB, the same file for every quant).
 """
 
+import contextlib
 import hashlib
 import json
 import os
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Callable, Iterable, Optional, cast
+from typing import TYPE_CHECKING, Callable, Iterable, Iterator, Optional, cast
 
 from . import gguf_pack
 from .diag import log
@@ -722,13 +723,123 @@ class _RowReader:
 
 # ---------------------------------------------------------------- decode fast path
 
-class _DeltaNetState(list):
-    """A deltanet layer's two cache entries as a compiled body sees them: plain
-    arrays in, plain arrays out, no padding and nothing to advance."""
-    lengths = None
+class Rewind:
+    """What one forward leaves behind so its recurrent caches can be put back to any
+    prefix of the tokens it read, without reading them again.
 
-    def advance(self, n: int) -> None:
-        pass
+    A speculative verify reads the pending token and the drafts in one forward. When
+    a draft is rejected the caches must describe only the tokens before it. The
+    attention caches trim; the recurrent ones cannot, and a second forward over the
+    accepted tokens costs about as much as the verify did. But every recurrent state
+    here is a function of values the forward already computed, row by row:
+
+    * a deltanet layer's conv window is a slice of the conv input, and its state is
+      the recurrence run over the first rows of q, k, v, a and b (one small kernel);
+    * the PLE layer's conv window and n-gram context are slices of what it read;
+    * the MTP block's held residual is one row of the last layer's output.
+
+    The engine runs a verify inside `rewinding()`; the compiled layers,
+    the PLE path and the drafting forward record into it, and `land(n)` rewrites the
+    caches to the state after the forward's first `n` tokens. `covers` says whether
+    every recurrent cache was recorded (a layer that took the stock graph records
+    nothing, and the engine then reads the accepted tokens again instead)."""
+
+    def __init__(self) -> None:
+        self._steps: list = []
+        self._parts: dict[int, set] = {}
+
+    def record(self, cache, part: str, step: Callable[[int], None]) -> None:
+        self._parts.setdefault(id(cache), set()).add(part)
+        self._steps.append(step)
+
+    def covers(self, caches: list) -> bool:
+        """True when each of `caches` (the recurrent ones) has all its parts: a
+        deltanet layer's two arrays, two more on the PLE layer, or the held residual."""
+        want = {1: {"held"}, 2: {"gdn"}, 4: {"gdn", "ple"}}
+        return all(self._parts.get(id(c)) == want.get(len(c.cache)) for c in caches)
+
+    def land(self, n: int) -> None:
+        for step in self._steps:
+            step(n)
+
+
+# The collector a verify forward records into, or None (every other forward).
+REWIND: Optional[Rewind] = None
+
+
+@contextlib.contextmanager
+def rewinding(on: bool = True) -> Iterator[Optional[Rewind]]:
+    """Record the forwards run inside into a fresh `Rewind` (None when not `on`)."""
+    global REWIND
+    rewind = Rewind() if on else None
+    REWIND = rewind
+    try:
+        yield rewind
+    finally:
+        REWIND = None
+
+
+def _gdn_step(gdn: "nn.Module", x: "mx.array", conv_state: "mx.array", state: "mx.array"):
+    """mlx-lm's `GatedDeltaNet.__call__` for an unpadded step with a warm cache, op
+    for op, also returning what `Rewind` needs: the conv input and the recurrence's
+    inputs. (out, conv window, state, conv input, q, k, v, a, b)."""
+    import mlx.core as mx
+    import mlx.nn as nn
+    from mlx_lm.layers.recurrent import gated_delta_update, normalize_qk
+    B, S, _ = x.shape
+    mixed_qkv = gdn.in_proj_qkv(x)
+    z = gdn.in_proj_z(x).reshape(B, S, gdn.n_v, gdn.dv)
+    b = gdn.in_proj_b(x)
+    a = gdn.in_proj_a(x)
+    conv_input = mx.concatenate([conv_state, mixed_qkv], axis=1)
+    window = mx.contiguous(conv_input[:, -(gdn.conv_kernel_size - 1):])
+    conv_out = nn.silu(gdn.conv1d(conv_input))
+    q, k, v = mx.split(conv_out, [gdn.key_dim, 2 * gdn.key_dim], axis=-1)
+    q = q.reshape(B, S, gdn.n_k, gdn.dk)
+    k = k.reshape(B, S, gdn.n_k, gdn.dk)
+    v = v.reshape(B, S, gdn.n_v, gdn.dv)
+    q, k = normalize_qk(q, k, inv_scale=gdn.dk**-0.5, eps=1e-6)
+    out, state = gated_delta_update(q, k, v, a=a, b=b, A_log=gdn.A_log,
+                                    dt_bias=gdn.dt_bias, state=state, mask=None,
+                                    use_kernel=not gdn.training)
+    out = gdn.out_proj(gdn.norm(out, gate=z).reshape(B, S, -1))
+    return out, window, state, conv_input, q, k, v, a, b
+
+
+def _record_gdn(rw: Rewind, cache, gdn: "nn.Module", state0: "mx.array", parts) -> None:
+    import mlx.core as mx
+    from mlx_lm.layers.recurrent import gated_delta_update
+    conv_input, q, k, v, a, b = parts
+    keep = gdn.conv_kernel_size - 1
+
+    def land(n: int) -> None:
+        cache[0] = mx.contiguous(conv_input[:, n:n + keep])
+        _, cache[1] = gated_delta_update(
+            q[:, :n], k[:, :n], v[:, :n], a=a[:, :n], b=b[:, :n], A_log=gdn.A_log,
+            dt_bias=gdn.dt_bias, state=state0, mask=None, use_kernel=not gdn.training)
+    rw.record(cache, "gdn", land)
+
+
+def _record_ple(rw: Rewind, cache, ple: "nn.Module", ids: "mx.array", before) -> None:
+    """The PLE layer's two windows after a step that read `ids`: `before` is the
+    pair (conv window, n-gram context) as the step found them. Both are the last
+    rows of (old window, new rows); the conv window is longer than any verify, so
+    the new rows are all still in it."""
+    import mlx.core as mx
+    conv0, ngram0 = before
+    conv1, S = cache[2], ids.shape[1]
+    length = conv1.shape[1]
+    if S > length:
+        return                      # rows already pushed out: not recoverable
+    eos = ple.ple_embedding.eos_token_id
+    seen = mx.concatenate([ngram0, (ids ^ eos).astype(ngram0.dtype)], axis=1)
+    width = ngram0.shape[1]
+
+    def land(n: int) -> None:
+        cache[2] = mx.contiguous(mx.concatenate(
+            [conv0[:, n:], conv1[:, length - S:length - S + n]], axis=1))
+        cache[3] = mx.contiguous(seen[:, n:n + width])
+    rw.record(cache, "ple", land)
 
 
 def install_fastpath(model: "nn.Module") -> bool:
@@ -775,10 +886,9 @@ def install_fastpath(model: "nn.Module") -> bool:
         layer._mlp_fast = mx.compile(mlp_body)
         if layer.layer_type == "linear_attention":
             def gdn_body(h, conv, state, layer=layer):
-                c = _DeltaNetState([conv, state])
                 x, inject = layer.attn_hyper_connection(h)
-                x = layer.linear_attn(x, None, c)
-                return _inject(h, x, inject), c[0], c[1]
+                x, *rest = _gdn_step(layer.linear_attn, x, conv, state)
+                return (_inject(h, x, inject), *rest)
             layer._gdn_fast = mx.compile(gdn_body)
         else:
             def pre_body(h, layer=layer):
@@ -884,12 +994,19 @@ def _fast_layer_class(base: type) -> type:
                          or cache[0] is None or cache[1] is None))):
             return base.__call__(self, h, mask=mask, conv_mask=conv_mask, cache=cache,
                                  ids=ids)
+        rw = REWIND
         if self.ple is not None:
             # The n-gram read happens on the host; the stock PLE adds it.
+            before = (cache[2], cache[3])
             h = h + self.ple(h, ids, cache, mask=None)
+            if rw is not None and before[0] is not None and before[1] is not None:
+                _record_ple(rw, cache, self.ple, ids, before)
         if self.layer_type == "linear_attention":
-            h, cache[0], cache[1] = self._gdn_fast(h, cache[0], cache[1])
+            state0 = cache[1]
+            h, cache[0], cache[1], *parts = self._gdn_fast(h, cache[0], cache[1])
             cache.advance(h.shape[1])
+            if rw is not None:
+                _record_gdn(rw, cache, self.linear_attn, state0, parts)
         else:
             x, inject = self._pre_fast(h)
             h = self._inject_fast(h, self.self_attn(x, mask, cache), inject)
@@ -1090,6 +1207,11 @@ def _mtp_classes() -> tuple[type, type]:
             self.mtp(e, mx.concatenate([before, h[:, :-1]], axis=1), rows)
             # A copy: a slice would keep the whole chunk's residual alive.
             held[0] = mx.contiguous(h[:, -1:])
+            rw = REWIND
+            if rw is not None:
+                def land(n: int, h=h, held=held) -> None:
+                    held[0] = mx.contiguous(h[:, n - 1:n])
+                rw.record(held, "held", land)
             # Nothing in this forward reads the block's rows: tie them to the output
             # so they are computed with it and their graph does not grow.
             return mx.depends(self.hyper_connection_mixer(h), mtp_cache_arrays(rows, held))
@@ -1160,7 +1282,8 @@ class DraftHead:
         self._stale = False
         self._base_ids = mx.array(base)
         self._base = self._slice(self._base_ids)
-        self.ids, self._more = self._base_ids, None
+        self.ids = self._base_ids
+        self._more: Optional["nn.Module"] = None
 
     def _slice(self, ids: "mx.array") -> "nn.Module":
         import mlx.core as mx

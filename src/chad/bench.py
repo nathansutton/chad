@@ -188,18 +188,146 @@ def _run_agentic(model_id: str, why: str, context_tokens: int) -> int:
     return 0
 
 
+# ---------------------------------------------------------------- replay
+#
+# The throughput benchmark decodes a continuation of tiled filler: text the drafter
+# predicts almost perfectly, so its decode figure is the best case. A coding turn is
+# reasoning, then a tool call or a file: the drafter is right less often there, and
+# every wrong draft costs a round. `--replay` decodes real turns and reports the
+# speed with the share of drafts accepted, reasoning and action apart.
+
+def _tool_call(name: str, **params: str) -> str:
+    body = "".join(f"<parameter={k}>\n{v}\n</parameter>\n" for k, v in params.items())
+    return f"\n\n<tool_call>\n<function={name}>\n{body}</function>\n</tool_call>"
+
+
+def builtin_turns() -> list[tuple[str, list[dict]]]:
+    """(label, messages) for three turns over one of chad's own modules, which every
+    install has: write new code, edit the file just read, explain it in prose."""
+    from .agent import build_system_prompt
+    path = os.path.join(os.path.dirname(__file__), "spill.py")
+    with open(path, encoding="utf-8") as f:
+        source = f.read()
+    system = {"role": "system", "content": build_system_prompt()}
+    read = [{"role": "assistant",
+             "content": "I'll read the module first.</think>" + _tool_call("read", path="spill.py")},
+            {"role": "tool", "name": "read", "content": source}]
+
+    def turn(ask: str, seen: bool) -> list[dict]:
+        return [system, {"role": "user", "content": ask}, *(read if seen else [])]
+
+    return [
+        ("write", turn("Write tests/test_spill.py: pytest tests for every public function "
+                       "in spill.py. Read the module, then write the whole file.", True)),
+        ("edit", turn("In spill.py, add type hints and a one-line docstring to every "
+                      "function that lacks them. Use the edit tool.", True)),
+        ("explain", turn("Without using any tools, explain in a few paragraphs how a "
+                         "coding agent should decide when to spill a long tool result "
+                         "to disk instead of keeping it in the context.", False)),
+    ]
+
+
+def trajectory_turns(trajectory: dict, steps: int) -> list[tuple[str, list[dict]]]:
+    """(label, messages) for up to `steps` agent steps of an ATIF trajectory (what
+    chad records with CHAD_TRAJECTORY, and the polyglot runs keep), spread over it:
+    each is the recorded transcript up to that step, and the model writes the step
+    again. An assistant turn is stored as chad stores it: the reasoning, `</think>`,
+    then the visible text with its tool calls."""
+    messages: list[dict] = []
+    turns: list[tuple[str, list[dict]]] = []
+    for n, step in enumerate(trajectory.get("steps") or [], start=1):
+        source, text = step.get("source"), step.get("message") or ""
+        if source in ("system", "user"):
+            messages.append({"role": source, "content": text})
+        elif source == "agent":
+            turns.append((f"step {n}", list(messages)))
+            think = step.get("reasoning_content")
+            messages.append({"role": "assistant",
+                             "content": (f"{think}</think>" if think else "") + text})
+            for result in (step.get("observation") or {}).get("results") or []:
+                messages.append({"role": "tool", "content": result.get("content") or ""})
+    if len(turns) <= steps:
+        return turns
+    return [turns[round(i * (len(turns) - 1) / (steps - 1))] for i in range(steps)] \
+        if steps > 1 else turns[-1:]
+
+
+def draft_counts(hist: dict) -> tuple[int, int]:
+    """(accepted, proposed) drafts of a GenStats round histogram."""
+    accepted = sum(i * n for row in hist.values() for i, n in enumerate(row))
+    proposed = sum(k * sum(row) for k, row in hist.items())
+    return accepted, proposed
+
+
+def _share(accepted: int, proposed: int) -> str:
+    return f"{accepted}/{proposed} ({accepted / proposed:.0%})" if proposed else "none"
+
+
+def _run_replay(model_id: str, why: str, path: str, steps: int, gen_tokens: int) -> int:
+    import json
+    if path:
+        with open(path, encoding="utf-8") as f:
+            turns = trajectory_turns(json.load(f), steps)
+        title = os.path.basename(path)
+    else:
+        turns, title = builtin_turns(), "built-in turns"
+    if not turns:
+        sys.stderr.write(f"{path}: no agent steps to replay\n")
+        return 2
+    eng = _bench_engine(model_id)
+    sys.stderr.write(f"loading {model_id} [{why}] ...\n")
+    eng.load()
+    w = 78
+    print("\n" + "=" * w)
+    print(f"chad bench --replay — {title} — {model_id}")
+    print("=" * w)
+    print(f"{'turn':10}{'prompt':>8}{'new':>7}{'gen':>6}{'tok/s':>8}   "
+          f"{'drafts: thinking':22}{'acting':18}")
+    print("-" * w)
+    tokens, seconds = 0, 0.0
+    think = [0, 0]
+    act = [0, 0]
+    for label, messages in turns:
+        prompt_ids = _render(eng.tok, messages)
+        _, st = eng.generate(prompt_ids, max_tokens=gen_tokens)
+        t, a = draft_counts(st.draft_hist), draft_counts(st.draft_hist_acting)
+        print(f"{label:10}{len(prompt_ids):>8}{st.prompt_tokens:>7}{st.generated_tokens:>6}"
+              f"{st.tok_per_s:>8.1f}   {_share(*t):22}{_share(*a):18}")
+        tokens += st.generated_tokens
+        seconds += st.gen_s
+        think = [think[0] + t[0], think[1] + t[1]]
+        act = [act[0] + a[0], act[1] + a[1]]
+    print("-" * w)
+    rate = tokens / seconds if seconds else 0.0
+    print(f"replay decode            {rate:6.1f} tok/s over {tokens} tokens")
+    print(f"drafts accepted          thinking {_share(*think)}, acting {_share(*act)}, "
+          f"all {_share(think[0] + act[0], think[1] + act[1])}")
+    print("=" * w + "\n")
+    return 0
+
+
 def main(argv=None, *,
-         run_agentic: Callable[[str, str, int], int] = _run_agentic) -> int:
+         run_agentic: Callable[[str, str, int], int] = _run_agentic,
+         run_replay: Callable[[str, str, str, int, int], int] = _run_replay) -> int:
     """`chad-bench`. `--agentic` hands the resolved model, the reason it was picked and
-    `--context-tokens` to `run_agentic`; otherwise the throughput benchmark runs here."""
+    `--context-tokens` to `run_agentic`; `--replay` hands them, the trajectory path
+    ("" for the built-in turns), `--steps` and the token budget to `run_replay`;
+    otherwise the throughput benchmark runs here."""
     ap = argparse.ArgumentParser(
         prog="chad-bench",
         description="Measure chad's prefill / decode / warm-step throughput on this machine.",
     )
     ap.add_argument("--prefill-tokens", type=int, default=5000,
                     help="size of the cold prompt to prefill (default: 5000)")
-    ap.add_argument("--gen-tokens", type=int, default=128,
-                    help="tokens to decode for the decode measurement (default: 128)")
+    ap.add_argument("--gen-tokens", type=int, default=None,
+                    help="tokens to decode for the decode measurement (default: 128; "
+                         "per turn with --replay, default 384)")
+    ap.add_argument("--replay", nargs="?", const="", default=None, metavar="TRAJECTORY",
+                    help="decode real coding turns and report tok/s with the share of "
+                         "drafts accepted: three built-in turns, or agent steps of an "
+                         "ATIF trajectory file (CHAD_TRAJECTORY, a polyglot run).")
+    ap.add_argument("--steps", type=int, default=6,
+                    help="agent steps of the trajectory to replay (default: 6)")
     ap.add_argument("--chunk", type=int, default=None,
                     help="prefill chunk size to feed the engine (overrides the "
                          "CHAD_PREFILL_CHUNK env var and the built-in default).")
@@ -218,6 +346,13 @@ def main(argv=None, *,
         model_id, why = _pick_model()
         _ensure_model(model_id)
         return run_agentic(model_id, why, args.context_tokens)
+    if args.replay is not None:
+        model_id, why = _pick_model()
+        _ensure_model(model_id)
+        return run_replay(model_id, why, args.replay, max(1, args.steps),
+                          args.gen_tokens or 384)
+    if args.gen_tokens is None:
+        args.gen_tokens = 128
 
     model_id, why = _pick_model()
     _ensure_model(model_id)
