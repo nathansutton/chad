@@ -1282,7 +1282,8 @@ class DraftHead:
         self._stale = False
         self._base_ids = mx.array(base)
         self._base = self._slice(self._base_ids)
-        self.ids, self._more = self._base_ids, None
+        self.ids = self._base_ids
+        self._more: Optional["nn.Module"] = None
 
     def _slice(self, ids: "mx.array") -> "nn.Module":
         import mlx.core as mx
