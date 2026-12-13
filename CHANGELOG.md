@@ -21,6 +21,8 @@ real coding turns, reporting tok/s with the share of drafts accepted.
   65536), `CHAD_QWEN4_DENSE_EXPERTS`. The `CHAD_DFLASH_*`, `CHAD_*QSDPA*` and
   `CHAD_*QMM*` switches are the 27B's and do nothing on Qwen4.
 - `CHAD_REASONING_EFFORT` takes `off`, `low`, `high` or `xhigh` on this model.
+- The reasoning view no longer prints tool-call XML. Qwen4 often writes its tool call
+  inside an unclosed `<think>`; the call ran, but its `<function=…>` text showed in grey.
 - The stock-engine comparison (`benchmarks/stock/`, and its table in
   `docs/benchmarks.md`) is gone. It measured the 27B against llama.cpp; Qwen4 has no
   like-for-like run yet, so the docs quote no numbers against another engine.
