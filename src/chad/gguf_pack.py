@@ -177,11 +177,13 @@ def fetch_hub(spec: str) -> str:
 def _hub_file_gb(repo_id: str, filename: str) -> Optional[float]:
     """The size in GB the hub reports for `filename` of `repo_id`, or None when the
     hub cannot be asked (offline, not found, network down)."""
-    import httpx
+    import httpx2
     from huggingface_hub import get_hf_file_metadata, hf_hub_url
     try:
         size = get_hf_file_metadata(hf_hub_url(repo_id, filename)).size
-    except (OSError, httpx.HTTPError):
+    # hf-hub's status errors are OSError subclasses; network-level failures are
+    # httpx2's, so both ends of "cannot be asked" are named here.
+    except (OSError, httpx2.HTTPError):
         return None
     return size / 1e9 if size is not None else None
 
