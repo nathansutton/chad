@@ -1503,10 +1503,16 @@ def _sliced_causal(queries, kd, vd, scale):
 
 
 def installed() -> bool:
-    """True when mlx_lm's attention helper is this module's fused-kernel patch."""
+    """True when mlx_lm's attention helper is this module's fused-kernel patch.
+    False when this mlx-lm carries no helper at `mlx_lm.models.base` to patch —
+    0.32.3 moved every model into its own package and the helper out of
+    `models.base` with it — so this answer and what `install()` can do never
+    disagree about whether the patch is in place."""
     try:
         from mlx_lm.models import base as lm_base
     except ImportError:
+        return False
+    if not hasattr(lm_base, "scaled_dot_product_attention"):
         return False
     return lm_base.scaled_dot_product_attention is _patched_sdpa
 
@@ -1514,22 +1520,32 @@ def installed() -> bool:
 def prefill_sliced() -> bool:
     """True when a prefill chunk's attention over a quantized cache runs in
     PREFILL_Q_SLICE-row slices: the patch is in and the slice is not switched off.
-    What the context governor reads to pick its prefill-transient floor."""
+    What `Engine.prefill_sliced` reads for the graphs this patch serves."""
     return installed() and not config.flag("CHAD_NO_PREFILL_SLICE")
 
 
 def install(kernel_ok: Callable[[], bool] = kernel_healthy) -> bool:
     """Patch the QuantizedKVCache branch of mlx_lm's attention helper to use
     the fused kernels on eligible decode steps. Safe no-op on failure (import
-    trouble, CHAD_NO_QSDPA, or a failed numeric self-check — `kernel_ok`, which is
-    kernel_healthy). A kernel that fails the check is refused even where an earlier
-    install already patched the helper, and the helper is left as it was."""
+    trouble, the helper attribute absent — see `installed()` — CHAD_NO_QSDPA,
+    or a failed numeric self-check — `kernel_ok`, which is kernel_healthy). A
+    kernel that fails the check is refused even where an earlier install already
+    patched the helper, and the helper is left as it was."""
     global _patched_sdpa
     if config.flag("CHAD_NO_QSDPA"):
         return False
     try:
-        import mlx.core as mx  # noqa: F401
         from mlx_lm.models import base as lm_base
+    except ImportError:
+        return False
+    if not hasattr(lm_base, "scaled_dot_product_attention"):
+        # The seam this patch rides is gone on this mlx-lm: stock attention
+        # stays, and a quantized cache is not auto-picked for it —
+        # `_resolve_kv_bits` takes its qsdpa_ok from this call. Checked before
+        # the kernel self-check so no compile is spent on an unusable stack.
+        return False
+    try:
+        import mlx.core as mx  # noqa: F401
         from mlx_lm.models.cache import QuantizedKVCache
     except ImportError:
         return False

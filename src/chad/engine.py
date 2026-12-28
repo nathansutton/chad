@@ -1014,6 +1014,21 @@ class Engine:
         from the grown cache when reading mx.get_active_memory()."""
         return len(self._cached_ids)
 
+    def prefill_sliced(self) -> bool:
+        """Whether this engine's prefill attention runs without the unfused path's
+        materialized score slab — the growing term that makes the governor's
+        prefill-transient floor climb with context. Two ways out of it: the 27B
+        graph slices the chunk's queries through mlx_qsdpa's patch; Qwen4 never
+        takes the unfused path at all — gguf_qwen4's attention dequantizes the
+        layer's K/V and runs mlx-lm's fused SDPA over it, leaving one layer's
+        dequantized rows instead of a slab. An fp16 Qwen4 cache needs no branch
+        here: the OOM snapshot returns to it, and `prefill_transient_bytes`
+        charges the tall floor on the unset kv_bits alone."""
+        if self._qwen4:
+            return True
+        from . import mlx_qsdpa
+        return mlx_qsdpa.prefill_sliced()
+
     def reset(self):
         """Public alias for `_reset_cache` (BaseEngine seam). Consumers (TUI /
         REPL / cli governor) call this; the private name stays the engine's own internal
