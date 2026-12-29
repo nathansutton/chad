@@ -52,8 +52,9 @@ dependencies = [
     # AutoTokenizer.register regression that held the old <5.13 cap: register did
     # `key.__module__.startswith("transformers.")` with no guard, so a string
     # config_class raised AttributeError at import. Both register call forms (string and
-    # class config_class — the pinned mlx-lm passes the class) verified on 5.25.0–5.27.1,
-    # Linux; the Mac re-gate of the range is pending (AGENTS.md).
+    # class config_class — the pinned mlx-lm passes the class) verified on 5.25.0–5.27.1.
+    # On a Mac 5.27.1 passes the gate and gives the token ids 5.12.1 did, rendered chat
+    # template included.
     "transformers>=5.25.0,<5.28",
     # transformers needs jinja2 to render `apply_chat_template` (chad's `_render` on every
     # backend). It's an OPTIONAL transformers dep — present transitively on a dev Mac but
