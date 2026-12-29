@@ -167,7 +167,7 @@ dev = [
 requires-dist = [
     { name = "gguf", specifier = ">=0.19.0,<0.20" },
     { name = "httpx2", specifier = ">=2.0,<3" },
-    { name = "huggingface-hub", specifier = ">=1.22.0" },
+    { name = "huggingface-hub", specifier = ">=2.4" },
     { name = "jinja2", specifier = ">=3.1" },
     { name = "mcp", specifier = ">=2,<3" },
     { name = "mlx", marker = "sys_platform == 'darwin'", specifier = ">=0.32.3,<=0.32.5" },

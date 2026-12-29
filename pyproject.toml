@@ -64,7 +64,9 @@ dependencies = [
     # verified end-to-end (full gate + live Parakeet-on-MLX transcription +
     # `chad prove` 4/4); staying open keeps 2.x-floored ASR deps adoptable.
     "numpy>=1.26,<3",
-    "huggingface-hub>=1.22.0", # first-run model download (cli.py/engine.py); imported directly, not just transitively
+    # First-run model download (cli.py/engine.py); imported directly, not just transitively.
+    # 2.x: the line whose network errors are httpx2's, which gguf_pack catches by name.
+    "huggingface-hub>=2.4",
     # gguf_pack's hub-size probe catches httpx2.HTTPError around hf-hub's metadata call:
     # hf-hub 1.x leaked httpx, which chad never declared and the 2.x move to httpx2 took
     # away; status errors are OSError subclasses, network-level failures are not.
