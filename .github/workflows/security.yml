@@ -40,7 +40,15 @@ jobs:
         # audits clean, so every waiver is gone. Keep it that way: a waiver here is a
         # standing promise to re-review, and the honest fix is almost always to let
         # the resolver move.
-        run: uv run --with pip-audit python -m pip_audit
+        #
+        # One waiver, and the resolver cannot move it: CVE-2026-137940 (pillow,
+        # MODERATE) is an ImageMath crash — INT32_MIN / -1 overflows into a hardware
+        # divide trap on a mode-I image, obtainable from a crafted TIFF — with no
+        # fixed release: 13.0.0, the latest on PyPI, is the last affected version.
+        # Reachability reviewed: pillow is a transitive dep of mlx-lm (image inputs
+        # for its multimodal models); chad is text-only and never opens an image, let
+        # alone runs ImageMath over one. Drop the flag the day a fixed pillow ships.
+        run: uv run --with pip-audit python -m pip_audit --ignore-vuln=CVE-2026-137940
 
   secrets:
     # Scans the entire history (fetch-depth: 0) for committed credentials. No license

@@ -42,7 +42,8 @@ updates:
       - dependency-name: "mlx-lm"
         update-types:
           ["version-update:semver-patch", "version-update:semver-minor", "version-update:semver-major"]
-      # transformers: >=5.0,<5.13 — 5.13 regressed AutoTokenizer.register (import crash).
+      # transformers: >=5.25.0,<5.28 — hand-gated: 5.13 regressed AutoTokenizer.register
+      # (an import crash, fixed in 5.25). Re-gate a new minor on a Mac, then widen.
       - dependency-name: "transformers"
         update-types: ["version-update:semver-minor", "version-update:semver-major"]
       # numpy: >=1.26,<3 — the 2.x line is verified end-to-end, so this rule now guards
