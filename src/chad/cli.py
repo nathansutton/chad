@@ -259,8 +259,8 @@ def _host_avail_bytes():
 # 1.57 / 1.71 / 1.51 / 2.19 GB at 8k / 80k / 131k / 262k / 393k / 508k; more layers add
 # nothing past the second attention layer, and `safety` holds the excess at 508k. A 1024
 # chunk takes 2.5 at 80k, which only a box with that much free is given. The 27B
-# (IQ3_XXS GGUF, 8-bit KV, drafter resident, one load): 1.44 / 1.81 / 1.47 / 1.81 / 1.55 / 1.82 / 1.90 GB at 8k / 16k /
-# 24k / 32k / 40k / 48k / 64k. Without either — an
+# (IQ3_XXS GGUF, 8-bit KV, drafter resident, one load): 1.44 / 1.81 / 1.47 / 1.81 /
+# 1.55 / 1.82 / 1.90 GB at 8k / 16k / 24k / 32k / 40k / 48k / 64k. Without either — an
 # fp16 cache (CHAD_KV_BITS=0, a shape the fused kernel does not cover), the patch absent
 # or CHAD_NO_PREFILL_SLICE — it climbs with context and saturates: 1.82 GB at 8k, 3.19
 # at 32k, 4.15 at 49k and 65k (27B, q3, 8-bit KV, snapshot on). Floors only:
