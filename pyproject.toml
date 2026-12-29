@@ -52,8 +52,9 @@ dependencies = [
     # AutoTokenizer.register regression that held the old <5.13 cap: register did
     # `key.__module__.startswith("transformers.")` with no guard, so a string
     # config_class raised AttributeError at import. Both register call forms (string and
-    # class config_class — the pinned mlx-lm passes the class) verified on 5.25.0–5.27.1,
-    # Linux; the Mac re-gate of the range is pending (AGENTS.md).
+    # class config_class — the pinned mlx-lm passes the class) verified on 5.25.0–5.27.1.
+    # On a Mac 5.27.1 passes the gate and gives the token ids 5.12.1 did, rendered chat
+    # template included.
     "transformers>=5.25.0,<5.28",
     # transformers needs jinja2 to render `apply_chat_template` (chad's `_render` on every
     # backend). It's an OPTIONAL transformers dep — present transitively on a dev Mac but
@@ -64,7 +65,9 @@ dependencies = [
     # verified end-to-end (full gate + live Parakeet-on-MLX transcription +
     # `chad prove` 4/4); staying open keeps 2.x-floored ASR deps adoptable.
     "numpy>=1.26,<3",
-    "huggingface-hub>=1.22.0", # first-run model download (cli.py/engine.py); imported directly, not just transitively
+    # First-run model download (cli.py/engine.py); imported directly, not just transitively.
+    # 2.x: the line whose network errors are httpx2's, which gguf_pack catches by name.
+    "huggingface-hub>=2.4",
     # gguf_pack's hub-size probe catches httpx2.HTTPError around hf-hub's metadata call:
     # hf-hub 1.x leaked httpx, which chad never declared and the 2.x move to httpx2 took
     # away; status errors are OSError subclasses, network-level failures are not.
