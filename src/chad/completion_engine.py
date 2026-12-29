@@ -50,6 +50,7 @@ from .base_engine import (
     GenStats,
     KVCheckpointRef,
     TailWatch,
+    template_think_close,
     think_ceiling_hit,
 )
 
@@ -158,6 +159,7 @@ class CompletionEngine:
         self._tokenizer_id = tokenizer_id or model_id
         # --- BaseEngine / drop-in data members ---
         self.tok: Optional["PreTrainedTokenizerBase"] = None   # loaded in load()
+        self.think_close = THINK_CLOSE   # the template's own marker, once load() has it
         self._cached_ids: list = []     # mirror of the server's cached prompt+generation
         # A truthy `cache_dir` is the agent's ONE test for "is a disk KV cache reachable?"
         # (agent.py gates its warm-start on it). Here the answer is no: the checkpoint
@@ -174,6 +176,7 @@ class CompletionEngine:
         t0 = time.time()
         from transformers import AutoTokenizer  # heavy import; defer to actual use
         self.tok = AutoTokenizer.from_pretrained(self._tokenizer_id)
+        self.think_close = template_think_close(self.tok)
         if not self.effective_ctx:
             # An explicitly pinned window means NO probe: an operator who pinned
             # everything shouldn't wait on a socket timeout to start.
@@ -269,7 +272,7 @@ class CompletionEngine:
         stays False); otherwise from client-side estimates (`approximate=True`).
 
         `think_ceiling` (close-and-continue): when a <think> run crosses the
-        ceiling, stop the request, tokenize THINK_CLOSE, and immediately re-request with
+        ceiling, stop the request, tokenize `think_close`, and immediately re-request with
         `prompt_ids` EXTENDED by the generation-so-far + close ids — no detokenize needed
         (unlike the openai path), since this backend already speaks token ids. `cache_prompt`
         reuses the common prefix, so the continuation is one cheap extra request, and
@@ -398,17 +401,17 @@ class CompletionEngine:
                 all_requests_timed = False
             if not salvage_here:
                 break
-            # Force-close the runaway <think> and loop once more: tokenize THINK_CLOSE
+            # Force-close the runaway <think> and loop once more: tokenize the close
             # and extend the prompt for the continuation request so `cache_prompt`
             # reuses the common prefix (no detokenize — this backend is token-native).
             if self.tok is None:
                 raise RuntimeError("generate() needs the tokenizer that load() brings up")
-            close_ids = list(self.tok.encode(THINK_CLOSE, add_special_tokens=False))
-            text += THINK_CLOSE
+            close_ids = list(self.tok.encode(self.think_close, add_special_tokens=False))
+            text += self.think_close
             # The injected close is part of the text the watchers are tracking; feed it
             # or the continuation re-trips the ceiling it was meant to resolve.
-            think_watch.feed(THINK_CLOSE)
-            stop_watch.feed(THINK_CLOSE)
+            think_watch.feed(self.think_close)
+            stop_watch.feed(self.think_close)
             all_gen_ids.extend(close_ids)
             n_out += len(close_ids)
             stats.salvaged = True
@@ -430,7 +433,7 @@ class CompletionEngine:
         # Mirror the server's slot cache (prompt + generation), exactly like the MLX
         # engine's `_cached_ids = prompt_ids + gen_ids` — this is what makes the next
         # turn's pre-generation estimate accurate in append-only transcripts. Correct
-        # across a salvage too: `all_gen_ids` already carries gen1 + THINK_CLOSE + gen2,
+        # across a salvage too: `all_gen_ids` already carries gen1 + the close + gen2,
         # which is exactly what the server's own slot cache holds after the continuation.
         self._cached_ids = prompt_ids + all_gen_ids
         return text, stats
