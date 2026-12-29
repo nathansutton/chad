@@ -68,7 +68,14 @@ except ImportError as _e:  # non-Apple host: remote backend only
 # importing mlx.core. Re-exported here so existing `from .engine import GenStats` keeps
 # working (bench.py, tests) — the class is unchanged.
 from . import config, suffix_reuse
-from .base_engine import THINK_CLOSE, GenStats, KVCheckpointRef, TailWatch, think_ceiling_hit
+from .base_engine import (
+    THINK_CLOSE,
+    GenStats,
+    KVCheckpointRef,
+    TailWatch,
+    template_think_close,
+    think_ceiling_hit,
+)
 from .diag import log
 
 # checkpoint filename prefixes (on the basename): the stable system+tools prefix every
@@ -576,6 +583,8 @@ class Engine:
     # (None: unchecked). The agent drops a setting outside them instead of letting
     # every render raise.
     reasoning_efforts: Optional[tuple[str, ...]] = field(init=False, default=None)
+    # What the think-ceiling salvage injects: the loaded template's own close marker.
+    think_close: str = field(init=False, default=THINK_CLOSE)
     # True once a Qwen4 GGUF is loaded (gguf_qwen4): mlx-lm's qwen4_exp graph, whose
     # attention layers cache a pair (keys/values + the QSA indexer's keys).
     _qwen4: bool = field(init=False, default=False)
@@ -790,6 +799,7 @@ class Engine:
         with (prism_pack.quiet_tokenizer_load(str(cfg.get("model_type", "")))
               if quiet else contextlib.nullcontext()):
             self.tok = load_tokenizer(model_path, eos_token_ids=eos)
+        self.think_close = template_think_close(self.tok)
         override, self.effective_ctx = self._ctx_override(path)
         if (prism or gguf_pack.is_gguf_pack(cfg)) and not gguf_pack.legacy_mlx_lm():
             raise RuntimeError(gguf_pack.LEGACY_MODEL_MESSAGE)
@@ -1882,7 +1892,7 @@ class Engine:
         run and force-close the block. None => byte-identical to a plain generate call.
 
         think_ceiling (close-and-continue): a runaway <think> past this many
-        tokens is force-closed by injecting THINK_CLOSE ids through the append-only cache,
+        tokens is force-closed by injecting `think_close` ids through the append-only cache,
         and decoding CONTINUES into the action in the SAME step (GenStats.salvaged set) —
         no new step, no re-derivation. None => off. This touches no cache trim/diff logic
         (the high-risk-zone invariant): the injection is a plain prefix-extension.
@@ -2073,14 +2083,14 @@ class Engine:
             try:
                 if _decode(gen_prompt, max_tokens) == "ceiling":
                     # Inject </think> and keep decoding the action IN THE SAME STEP. One salvage
-                    # per step: once THINK_CLOSE is in `text`, think_ceiling_hit can't refire.
+                    # per step: once the close is in `text`, think_ceiling_hit can't refire.
                     # It goes into `text` and `gen_ids` only when it is fed, since both must
                     # describe exactly what the cache holds: with no room left for it (or a
                     # stop requested) the turn ends inside the think instead.
-                    close_ids = list(self.tok.encode(THINK_CLOSE, add_special_tokens=False))
+                    close_ids = list(self.tok.encode(self.think_close, add_special_tokens=False))
                     if (len(gen_ids) + len(close_ids) < max_tokens
                             and not (should_stop and should_stop())):
-                        text += THINK_CLOSE
+                        text += self.think_close
                         gen_ids.extend(close_ids)
                         stats.salvaged = True
                         _decode(close_ids, max_tokens - len(gen_ids))
@@ -2676,7 +2686,7 @@ class Engine:
                         if stop:
                             break
                         pend, pend_val = None, pv
-                    close_ids = list(self.tok.encode(THINK_CLOSE,
+                    close_ids = list(self.tok.encode(self.think_close,
                                                      add_special_tokens=False))
                     y2 = mx.array([pend_val] + close_ids, dtype=mx.uint32)
                     hid2 = lm.model(y2[None], cache=mc)
@@ -3101,12 +3111,12 @@ class Engine:
 
                 # -- think-ceiling close-and-continue ---------------------------
                 # This path runs at temp>0 where think spirals live, so unlike PLD
-                # it wires the salvage: feed the pending token + THINK_CLOSE ids in
+                # it wires the salvage: feed the pending token + `think_close` ids in
                 # one forward (a plain prefix-extension — no trim/diff logic), emit
                 # them, catch the drafter up, and keep decoding the action.
                 if (not stats.salvaged
                         and think_ceiling_hit(detok.text, len(out_ids), think_ceiling)):
-                    close_ids = list(self.tok.encode(THINK_CLOSE,
+                    close_ids = list(self.tok.encode(self.think_close,
                                                      add_special_tokens=False))
                     y2 = mx.array([y_val] + close_ids, dtype=mx.uint32)
                     with drafter.tapped():
@@ -3130,7 +3140,7 @@ class Engine:
                             if seg:
                                 on_token(seg)
                     stats.salvaged = True
-                    think_closed.feed(THINK_CLOSE)
+                    think_closed.feed(self.think_close)
                     # The freshly sampled token must be EMITTED here as well as
                     # made pending: the loop invariant is that the pending token is
                     # already in out_ids (it always enters as a committed bonus

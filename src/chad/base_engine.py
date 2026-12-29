@@ -13,8 +13,24 @@ by a backend that never loads mlx. `GenStats` lives here (not `engine.py`) preci
 the remote adapter can build one without dragging in `mlx.core`.
 """
 
+import logging
 from dataclasses import dataclass, field
-from typing import Any, Callable, Iterable, Optional, Protocol, runtime_checkable
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Iterable,
+    Optional,
+    Protocol,
+    Union,
+    runtime_checkable,
+)
+
+if TYPE_CHECKING:
+    from mlx_lm.tokenizer_utils import TokenizerWrapper
+    from transformers import PreTrainedTokenizerBase
+
+log = logging.getLogger("chad")
 
 # Close-and-continue salvage: the marker injected to force-close a <think> run
 # that has blown past the ceiling, so decoding continues into the ACTION *in the same step*
@@ -22,7 +38,39 @@ from typing import Any, Callable, Iterable, Optional, Protocol, runtime_checkabl
 # reasoning (the measured anti-fix: force-close-then-new-step cost 3.8x total think). Both
 # engines inject this same string: the MLX path tokenizes it and feeds the ids through the
 # append-only cache; the llama path hands it back as an assistant-prefix continuation.
+#
+# This is the fallback. The marker has to be the one the model's template renders between
+# reasoning and content, or the next step's prompt diverges from the cache right at it and
+# the whole salvaged step is read again, so each engine asks `template_think_close` once
+# its tokenizer is loaded.
 THINK_CLOSE = "\n</think>\n\n"
+
+_CLOSE_PROBE_REASONING = "chadprobeRSN"
+_CLOSE_PROBE_CONTENT = "chadprobeANS"
+
+
+def template_think_close(tok: "Union[PreTrainedTokenizerBase, TokenizerWrapper]") -> str:
+    """The exact text `tok`'s chat template puts between an assistant turn's reasoning and
+    its content: `</think>` on Qwen4, `\\n</think>\\n\\n` on Qwen3.8. Read off a render of
+    known sentinels, since what a template does is what it renders. THINK_CLOSE when the
+    template cannot be probed or puts anything but a close tag and whitespace there (one
+    that ignores `reasoning_content`)."""
+    try:
+        text = str(tok.apply_chat_template(
+            [{"role": "user", "content": "u"},
+             {"role": "assistant", "reasoning_content": _CLOSE_PROBE_REASONING,
+              "content": _CLOSE_PROBE_CONTENT}],
+            add_generation_prompt=False, enable_thinking=True, tokenize=False))
+    except Exception as e:  # noqa: BLE001 — an unprobeable template must not break the load
+        log.info("think close: template not probed (%s); using %r", e, THINK_CLOSE)
+        return THINK_CLOSE
+    _, found, rest = text.partition(_CLOSE_PROBE_REASONING)
+    close, found_content, _ = rest.partition(_CLOSE_PROBE_CONTENT)
+    if not (found and found_content and close.strip() == "</think>"):
+        log.info("think close: template renders no plain </think>; using %r", THINK_CLOSE)
+        return THINK_CLOSE
+    log.info("think close: %r", close)
+    return close
 
 
 @dataclass(frozen=True)
@@ -243,7 +291,7 @@ class BaseEngine(Protocol):
         exactly so `Engine` satisfies this protocol unchanged.
 
         `think_ceiling`: when set, a <think> run that exceeds this many tokens is
-        force-closed (THINK_CLOSE injected) and decoding CONTINUES into the action in the
+        force-closed (the template's close injected) and decoding CONTINUES into the action in the
         same step, setting `GenStats.salvaged`. None => off (byte-identical to before)."""
         ...
 

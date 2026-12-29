@@ -8,11 +8,15 @@ tests/test_openai_engine.py; the deltas ARE the point: token-id prompts go over 
 wire verbatim (no decode), and server timings produce exact (non-approximate) stats.
 """
 
+import pytest
+
+from chad.agent import split_inline_reasoning
 from chad.base_engine import (
     THINK_CLOSE,
     BaseEngine,
     GenStats,
     TailWatch,
+    template_think_close,
     think_ceiling_hit,
 )
 from chad.completion_engine import (
@@ -470,6 +474,63 @@ def test_generate_salvage_does_not_refire_on_the_injected_close():
     assert stats.salvaged is True
     assert len(bodies) == 2, "salvaged more than once — the injected close was missed"
     assert THINK_CLOSE in text
+
+
+class _TemplateTok(_FakeTok):
+    """A tokenizer whose chat template puts `close` between reasoning and content, the
+    way Qwen3.8's and Qwen4's do; None is a template that ignores `reasoning_content`."""
+
+    def __init__(self, close):
+        self.close = close
+
+    def apply_chat_template(self, msgs, add_generation_prompt=False,
+                            enable_thinking=True, tokenize=False):
+        out = []
+        for m in msgs:
+            body = m["content"]
+            if m["role"] == "assistant" and self.close is not None:
+                body = "<think>" + m["reasoning_content"] + self.close + body
+            out.append(f"<{m['role']}>{body}<end>")
+        return "".join(out) + ("<assistant><think>" if add_generation_prompt else "")
+
+
+@pytest.mark.parametrize("close", ["</think>", "\n</think>\n\n"])
+def test_think_close_is_the_template_s_own(close):
+    assert template_think_close(_TemplateTok(close)) == close
+
+
+def test_think_close_falls_back_when_the_template_cannot_say():
+    class Boom:
+        def apply_chat_template(self, *a, **kw):
+            raise ValueError("no user query found in messages")
+
+    assert template_think_close(Boom()) == THINK_CLOSE
+    assert template_think_close(_TemplateTok(None)) == THINK_CLOSE
+    # Something besides the marker sits between the two: not a string to inject.
+    assert template_think_close(_TemplateTok("</think><sep>")) == THINK_CLOSE
+
+
+@pytest.mark.parametrize("close", ["</think>", "\n</think>\n\n"])
+def test_salvaged_step_re_renders_as_an_extension_of_the_cache(close):
+    """What the salvage is for: the next step reuses the salvaged one. The text the cache
+    holds (prompt, runaway think, injected close, action) has to be a prefix of the next
+    prompt; a close the template would not have written breaks it before the action."""
+    first = list(_sse({"content": "think ", "tokens": [1], "stop": False},
+                      {"content": "more", "tokens": [2], "stop": False}))
+    second = list(_sse({"content": "acting", "tokens": [3], "stop": False},
+                       {"content": "", "tokens": [], "stop": True, "timings": {}}))
+    ad, _ = _salvage_adapter(first, second)
+    ad.tok = _TemplateTok(close)
+    ad.think_close = template_think_close(ad.tok)
+    text, stats = ad.generate([1], max_tokens=50, think_ceiling=2)
+    assert stats.salvaged is True
+
+    user = {"role": "user", "content": "go"}
+    cached = ad.tok.apply_chat_template([user], add_generation_prompt=True) + text
+    turn = split_inline_reasoning({"role": "assistant", "content": text})
+    after = ad.tok.apply_chat_template(
+        [user, turn, {"role": "tool", "content": "ok"}], add_generation_prompt=True)
+    assert after.startswith(cached)
 
 
 def test_note_round_keeps_a_histogram_per_width_and_phase():

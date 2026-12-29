@@ -1458,12 +1458,14 @@ def test_salvage_records_only_the_close_it_feeds():
         check("no room: ledger is prompt + what was generated",
               eng._cached_ids == prompt + stats.gen_ids, eng._cached_ids)
 
-        # Room to spare: the close is fed, recorded, and decoding continues after it.
+        # Room to spare: the close is fed, recorded, and decoding continues after it. It is
+        # the loaded template's marker, not the fallback.
         seeds.clear()
         eng = _plain_generate_engine([])
         eng.tok = _Tok()
+        eng.think_close = "</think>"
         text, stats = eng.generate(prompt, max_tokens=10, think_ceiling=4)
-        check("room: close in text", "</think>" in text, repr(text))
+        check("room: the template's close in text", "xxxx</think>x" in text, repr(text))
         check("room: marked salvaged", stats.salvaged is True)
         check("room: close fed as the re-entry seed", seeds[-1] == [9001, 9002], seeds)
         check("room: close ids recorded after the think",
