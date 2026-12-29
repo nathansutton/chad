@@ -43,6 +43,8 @@ from . import gguf_pack
 from .diag import log
 
 if TYPE_CHECKING:  # mlx is imported lazily inside the functions so the module loads on Linux
+    from concurrent.futures import ThreadPoolExecutor
+
     import mlx.core as mx
     import mlx.nn as nn
     import numpy as np
@@ -702,7 +704,7 @@ class _RowReader:
     """Rows of a fixed-width table in a file, read with parallel preads (the GIL is
     released while each one waits on the disk)."""
 
-    _pool = None
+    _pool: "Optional[ThreadPoolExecutor]" = None
 
     def __init__(self, path: str, offset: int, row_bytes: int):
         self.fd = os.open(path, os.O_RDONLY)
