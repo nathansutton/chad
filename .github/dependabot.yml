@@ -5,6 +5,11 @@ updates:
     directory: "/"
     schedule:
       interval: weekly
+    groups:
+      # init and analyze refuse to run at different versions, so a PR that moves only
+      # one of them can never go green.
+      codeql-action:
+        patterns: ["github/codeql-action/*"]
     commit-message:
       prefix: ci
 
