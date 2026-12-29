@@ -50,7 +50,7 @@ dependencies = [
     # it now does `key.__module__.startswith("transformers.")` with no hasattr guard, and
     # mlx-lm's tokenizer_utils passes the *string* "NewlineTokenizer" as config_class →
     # AttributeError at import. Cap below 5.13 until mlx-lm or transformers fixes it.
-    "transformers>=5.0,<5.13",
+    "transformers>=5.25.0,<5.26",
     # transformers needs jinja2 to render `apply_chat_template` (chad's `_render` on every
     # backend). It's an OPTIONAL transformers dep — present transitively on a dev Mac but
     # absent in a clean install (e.g. chad inside a Linux benchmark container), where its
